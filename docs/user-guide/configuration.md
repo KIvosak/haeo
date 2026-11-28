@@ -12,7 +12,7 @@ HAEO configuration happens entirely through Home Assistant's UI. You'll:
 2. Add **Element Entries** (batteries, grids, solar, loads)
 3. Add **Connection Entries** (defining how energy flows between elements)
 
-## Creating Your First Hub
+## Creating your first hub
 
 ### Add the integration
 
@@ -36,75 +36,88 @@ A unique name for your energy hub (for example, "Home Energy System").
 
 #### Planning horizon
 
-Choose a planning horizon preset that matches your forecast coverage.
-Presets automatically populate tier configuration.
-Select **Custom** to define tier counts and durations yourself.
+The planning horizon sets how far ahead HAEO plans and how long each period in the plan is.
+Choose **Preset** or **Forecast sensor**.
 
-#### Custom tiers
-
-HAEO uses dynamic interval sizing to balance precision and performance.
-When you select **Custom**, the next step lets you configure up to four tiers, each specifying how many intervals to create and their duration in minutes.
-
-| Tier | Default Count | Default Duration | Purpose                             |
-| ---- | ------------- | ---------------- | ----------------------------------- |
-| 1    | 5             | 1 minute         | High-resolution near-term decisions |
-| 2    | 5             | 5 minutes        | Short-term response                 |
-| 3    | 46            | 30 minutes       | Day-ahead planning                  |
-| 4    | 48            | 60 minutes       | Extended horizon                    |
-
-The custom tier defaults create approximately 104 intervals spanning roughly 72 hours:
-
-- 5 × 1 min = 5 minutes of fine-grained control
-- 5 × 5 min = 25 minutes of responsive planning
-- 46 × 30 min ≈ 23 hours of day-ahead optimization
-- 48 × 60 min = 48 hours of extended lookahead
-
-**Why variable intervals?**
+**Preset** plans 2, 3, 5, or 7 days ahead (5 days by default).
+Choose a horizon that matches your forecast coverage.
+Periods start at 1 minute, then grow to 5, 30, and 60 minutes further out.
+Each change in period length lines up with the clock, and the horizon ends exactly the chosen number of days after it starts.
 
 Near-term decisions benefit from high resolution because they directly influence immediate actions.
 Distant periods can use coarser resolution since forecasts become less reliable further out and battery decisions today rarely depend on hour-by-hour precision three days from now.
 
-**Tuning tips**:
+HAEO uses [forecast cycling](forecasts-and-sensors.md#forecast-coverage-and-cycling) to extend partial forecast data across the full horizon.
+A 24-hour solar forecast cycles to cover longer horizons with time-of-day alignment preserved.
 
-- Set tier counts to zero to disable a tier entirely
-- Increase tier 1 count for faster-responding systems (EV chargers, heat pumps)
-- Reduce tier 4 count if optimization takes too long
-- Match tier 1 duration to your fastest-updating price or forecast sensor
+**Forecast sensor** takes the horizon from a sensor whose `forecast` attribute lists the period boundaries.
+Use it when you want a period layout the presets do not offer, or to plan two hubs on the same horizon.
+The attribute is a list of points, and the `time` of each point is a period boundary, so a forecast with 25 points describes 24 periods.
+Any other keys in a point, such as `value`, are ignored.
+Another hub's [forecast horizon sensor](optimization.md#forecast-horizon) publishes exactly this format.
+The horizon updates whenever the sensor's forecast times change.
 
-Presets automatically adjust the Tier 4 count to match the selected horizon.
-HAEO uses intelligent forecast cycling to extend partial forecast data across the full horizon.
-A 24-hour solar forecast automatically cycles to cover longer horizons with time-of-day alignment preserved.
+The setup and options forms reject a sensor that does not report at least two increasing times.
+They also reject the hub's own sensors, because those are calculated on its horizon.
+If the sensor is not available when Home Assistant starts, HAEO retries setting up the hub until it is.
+If the sensor later stops reporting a usable forecast, HAEO keeps planning with the last horizon it read and logs a warning.
 
-#### Advanced Mode
+For example, this [template sensor](https://www.home-assistant.io/integrations/template/) describes 48 hours of 15-minute periods, starting at the current quarter hour:
 
-Advanced Mode is a hub-level setting that enables access to raw modeling elements for advanced users.
+```yaml
+template:
+  - sensor:
+      - name: Planning horizon
+        state: '48'
+        attributes:
+          forecast: >-
+            {% set start = now().replace(second=0, microsecond=0) %}
+            {% set start = start - timedelta(minutes=start.minute % 15) %}
+            {% set ns = namespace(points=[]) %}
+            {% for i in range(4 * 48 + 1) %}
+            {% set time = (start + timedelta(minutes=15 * i)).isoformat() %}
+            {% set ns.points = ns.points + [{"time": time}] %}
+            {% endfor %}
+            {{ ns.points }}
+```
 
-**When enabled**, Advanced Mode makes additional element types available that provide direct access to model layer components.
-These advanced elements require manual connection configuration and are intended for users who understand the underlying optimization model.
+The template renders again every minute, but the forecast only changes at each quarter hour, so the horizon moves forward every 15 minutes.
+
+!!! note "Upgrading from custom tiers"
+
+    Earlier versions offered a **Custom** horizon with up to four tiers of interval counts and durations.
+    Custom tiers are no longer available.
+    When you upgrade, a hub that used custom tiers switches to the 5-day preset, and a hub on a preset keeps it.
+    A hub that switched raises a repair issue titled "*hub name* now plans 5 days ahead" so the change does not go unnoticed; ignore it once you have read it.
+    To recreate a custom layout, build a sensor that lists your period boundaries and choose it as a **Forecast sensor**.
+
+#### Expose raw model elements
+
+**Expose raw model elements** is a hub-level setting that shows low-level model building blocks you connect manually.
+
+**When enabled**, additional element types become available that provide direct access to model layer components.
+These raw model elements require manual connection configuration and are intended for deliberately building the optimization model yourself.
 
 **When disabled** (default), only standard elements are available.
 Standard elements provide automatic connections and optimized behavior suitable for most use cases.
 
-Most users should leave Advanced Mode disabled.
-Enable Advanced Mode only if you need direct control over the underlying model layer components.
+Most users should leave this setting off.
+Turn it on only if you are deliberately building the optimization model yourself.
 
-See the [elements overview](elements/index.md) for details on which elements require Advanced Mode.
+Each element that needs this setting says so in a **Raw model element** note at the top of its page in the [elements overview](elements/index.md).
 
 Click **Submit** to create your hub.
-If you selected **Custom**, complete the custom tier step before the hub is created.
 
-## Adding Elements
+## Adding elements
 
 After creating your hub, add elements to represent your devices through the Home Assistant UI.
 
 1. Navigate to **Settings** → **Devices & Services**
 2. Find your **HAEO** integration
 3. Click on the integration card to open the hub details page
-4. Click the **`:` menu button** (three vertical dots in top right)
-5. Select **Add Entry** from the dropdown menu
-6. Choose the element type you want to add from the list
-7. Complete the configuration
-8. Click **Submit** to create the element
+4. Click the button for the element type you want to add (**Battery**, **Grid**, **Solar**, **Load**, **EV**, ...) at the top of the page
+5. Complete the configuration
+6. Click **Submit** to create the element
 
 **Editing existing elements**: Click the :material-cog: **cog icon** next to each element entry to modify its configuration.
 
@@ -115,9 +128,6 @@ Most elements are configured in a single step where you enter:
 1. **Element name**: A unique, descriptive name for the element
 2. **Connection target**: Which element this connects to (for elements that require connections)
 3. **Input fields**: For each field, choose how to provide the value
-
-Some elements add a follow-up step when optional settings are enabled.
-For example, the battery flow adds a partitions step when you enable undercharge and overcharge configuration.
 
 #### Input field options
 
@@ -135,8 +145,8 @@ Each input field provides a dropdown with these choices:
 
 !!! tip "Constant values are adjustable"
 
-    Fields configured with "Constant" create input entities in Home Assistant.
-    You can adjust these values at runtime without reconfiguring the element.
+    Every field you configure creates an input entity in Home Assistant.
+    For fields set to "Constant", you can adjust the value from that entity at runtime without reconfiguring the element.
 
 !!! note "Network entry"
 
@@ -149,11 +159,11 @@ HAEO provides element types for modeling different aspects of energy systems:
 energy storage, power generation, consumption, grid connections, and network topology.
 
 Most elements create automatic connections to simplify configuration.
-Some advanced elements provide direct access to model layer components and require manual connection setup.
+Some raw model elements provide direct access to model layer components and require manual connection setup.
 
 See the [elements overview](elements/index.md) for detailed configuration guides for each element type.
 
-## Defining Connections
+## Defining connections
 
 Connections define how energy flows between elements.
 Add them from the same hub page as elements by selecting **Connection** from the element type list.
@@ -172,9 +182,9 @@ This network requires connections between elements and the central node.
 Most elements create these connections automatically.
 You only need explicit Connection elements when you need custom power flow paths, efficiency losses, or transmission costs.
 
-See the [Connections guide](elements/connections.md) for detailed information and examples.
+See the [Connections guide](elements/connection.md) for detailed information and examples.
 
-## Viewing Configuration
+## Viewing configuration
 
 ### Integration page
 
@@ -187,7 +197,7 @@ On the HAEO integration page, you'll see:
 Each sensor includes forecast attributes with future timestamped values.
 See the [Understanding Results guide](optimization.md) for details on interpreting sensor values.
 
-## Modifying Configuration
+## Modifying configuration
 
 ### Editing elements and connections
 
@@ -197,18 +207,39 @@ Changes trigger a new optimization.
 ### Removing elements and connections
 
 Use the three-dot menu on each entry to delete it.
-The hub automatically adjusts optimization for remaining elements.
+Deleting an element also deletes the prices set on its own form.
+Everything else that names it stays as it is, including connections, buffers, and policy rules you wrote yourself.
+This means you can delete an element and add it again under the same name, and everything that named it works as before; only its own prices need setting again.
 
-!!! danger "Cascade effects"
+!!! warning "Elements that name a deleted element"
 
-    Removing elements used in connections may affect network connectivity.
+    While any element names an element that no longer exists, HAEO cannot plan.
+    A repair issue titled "Elements refer to elements that do not exist" lists each element and the names it is missing.
+    Add the missing element again with the same name, or reconfigure or delete each element that names it.
+    See [elements refer to elements that do not exist](troubleshooting.md#elements-refer-to-elements-that-do-not-exist).
+
+Renaming an element renames it everywhere it is named.
 
 ### Editing hub settings
 
-Click **Configure** on the hub entry to modify the planning horizon, tiers, or advanced settings.
+Click **Configure** on the hub entry to modify the planning horizon or advanced settings.
 Changes trigger immediate re-optimization with the new parameters.
 
-## Best Practices
+**Sensor gap tolerance**, in the advanced settings, is how long HAEO plans with a sensor's last reading silently when the sensor stops reporting, such as while its integration reloads or a cloud service is briefly down.
+HAEO keeps planning with that last reading for as long as the sensor is out, so one flaky device does not stop the whole plan.
+Once the tolerance passes, the optimization status reads **Degraded** and a repair issue names the sensor, until it reports again.
+It is 60 seconds by default, which covers a short dropout without a warning; set it to 0 to be told about every gap at once.
+After a restart, a sensor that has not reported yet is planned on with its last reading in the recorder, and the tolerance counts from when the sensor last reported it, so a long restart is reported as degraded at once.
+Repair issues for those sensors wait one tolerance after HAEO starts, so integrations that are still starting have time to report before HAEO raises one; a sensor still out after that gets its repair issue.
+A sensor with no last reading in the recorder either, because it is new, excluded from the recorder, or its history was purged, still makes its input unavailable, and HAEO stops planning until it reports.
+Calendars and energy meters read over a window are not held: when HAEO cannot read a calendar's upcoming events, or a meter stops reporting, the input becomes unavailable at once rather than plan on events or totals that may be out of date.
+See [an input has no reading](troubleshooting.md#an-input-has-no-reading) for what happens and how to tell.
+
+**Relax impossible plans**, in the advanced settings, keeps planning when your forecasts ask for more than your system can do.
+It is off by default, so an impossible plan fails and a repair issue names the constraints that conflict.
+See [no plan meets every constraint](troubleshooting.md#no-plan-meets-every-constraint) for what each setting does.
+
+## Best practices
 
 ### Start simple
 
@@ -233,10 +264,10 @@ Choose descriptive element names using friendly, readable format:
 ### Monitor performance
 
 Watch optimization duration in the sensor.
-If it takes too long, adjust interval tiers (increase durations or reduce counts).
+If it takes too long, choose a shorter preset or a forecast sensor with fewer periods.
 See [performance considerations](optimization.md#performance-considerations) for more details.
 
-## Next Steps
+## Next steps
 
 Use these resources to expand your configuration and understand the results.
 

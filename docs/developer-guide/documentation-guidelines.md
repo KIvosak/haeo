@@ -54,8 +54,7 @@ Elsewhere, favour neutral language such as "elements" or "devices".
 
 ## Link checking
 
-- Use `mkdocs serve` or `mkdocs build` to surface warnings about missing pages.
-- Manually click each new or updated internal link to confirm it resolves.
+- `uv run zensical build` must succeed, and it fails on any internal link or `#anchor` that does not resolve.
 - Verify external Home Assistant links still lead to maintained content.
 - Replace redirected URLs with their final destinations.
 
@@ -135,14 +134,8 @@ Choose the chart type that best represents the concept:
 
 ### Semantic color usage
 
-HAEO diagrams use consistent semantic colors configured in `docs/javascripts/mermaid-config.js`:
-
-- **Blue** (primary): General elements, neutral components, battery storage
-- **Green** (secondary): Generation sources (solar, renewable energy)
-- **Red** (tertiary): Consumption (loads, imported power)
-- **Yellow/Amber**: Grid connections, pricing, warnings
-
-These colors automatically adapt for light and dark modes via the mermaid configuration.
+Diagrams use the site theme's default mermaid styling, which adapts to light and dark modes.
+Do not set colors in diagram syntax: a hard-coded color stays fixed when the reader switches modes.
 
 ### Styling guidelines
 
@@ -175,11 +168,6 @@ xychart-beta
     line [0, 2, 5, 8, 5, 2, 0, 2, 5]
 ```
 
-### Configuration reference
-
-The mermaid theme configuration in `docs/javascripts/mermaid-config.js` ensures diagrams adapt to the user's selected theme.
-To modify diagram colors or add new semantic categories, update the `themeVariables` in that file.
-
 ## Technical accuracy checklist
 
 Before committing documentation changes, verify:
@@ -204,16 +192,16 @@ Before committing documentation changes, verify:
 - [ ] Sensor field types link to forecasts-and-sensors.md
 - [ ] Code examples match actual implementation (verify against source)
 - [ ] Configuration examples use valid YAML structure
-- [ ] Sensor naming matches actual output (e.g., `power_imported` not `import_power`)
+- [ ] Entity IDs and sensor names match what HAEO creates (check a scenario's `outputs.json`)
 
 ## Next steps requirements
 
-All user-facing pages must end with a **Next Steps** section.
-This replaces the traditional "Related Documentation" bullet list pattern, use Next Steps cards instead.
+All user-facing pages must end with a **Next steps** section (heading `## Next steps`).
+This replaces the traditional "Related Documentation" bullet list pattern, use Next steps cards instead.
 
 ### Purpose
 
-Next Steps sections help users discover related topics and continue their learning journey.
+Next steps sections help users discover related topics and continue their learning journey.
 They prevent dead-ends and guide users toward completing common workflows.
 They also provide links to deeper technical resources (like modeling documentation) for readers who want more detail.
 
@@ -222,7 +210,7 @@ They also provide links to deeper technical resources (like modeling documentati
 Use Material for MkDocs grid cards format (match `docs/index.md`):
 
 ```markdown
-## Next Steps
+## Next steps
 
 <div class="grid cards" markdown>
 
@@ -245,7 +233,7 @@ Use Material for MkDocs grid cards format (match `docs/index.md`):
 - **Actionable descriptions**: Focus on what users will do or learn, not just topic names
 - **Appropriate icons**: Use Material icons that match the topic (`:material-battery-charging:`, `:material-chart-line:`, etc.)
 
-### Examples of good Next Steps
+### Examples of good next steps
 
 From solar configuration:
 
@@ -280,8 +268,8 @@ Developer documentation explains architecture and design decisions, not implemen
 
 When referencing implementation:
 
-- Link to the specific module on GitHub: [`TimeSeriesLoader`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/core/data/loader/time_series_loader.py)
-- Reference function/class names in text: "The `combine_sensor_payloads()` function merges multiple sensors..."
+- Link to the specific module on GitHub: [`resolve_field`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/core/data/loader/config_loader.py)
+- Reference function/class names in text: "The `fuse_sensor_payloads()` function merges multiple sensors..."
 - Describe purpose and behavior, not implementation: "combines additively" not "loops through payloads and sums values"
 
 ### When code examples are appropriate
@@ -298,8 +286,8 @@ Keep snippets minimal and focused on the concept being explained.
 
 - Confirm terminology matches the glossary above.
 - Compare duplicate topics (for example, battery configuration vs battery modeling) to ensure they complement rather than repeat one another.
-- Ensure every user-facing page ends with a **Next Steps** section that links to the most relevant follow-up topics, and refresh those links whenever nearby content changes.
-- Match the **Next Steps** layout in `docs/index.md`.
+- Ensure every user-facing page ends with a **Next steps** section that links to the most relevant follow-up topics, and refresh those links whenever nearby content changes.
+- Match the **Next steps** layout in `docs/index.md`.
     Use a Material grid, apply `{ .lg .middle }` to the icon, follow with a descriptive sentence, and finish with an arrow-link call to action.
 - Summarise directory layouts at a high level; avoid listing every file because those inventories fall out of date quickly.
 - Make sure each page introduces a concept once and references it elsewhere instead of re-explaining it.
@@ -449,7 +437,8 @@ Primitives are defined in `tests/guides/primitives/` and include:
 - `add_grid(page, name=..., ...)` — Add a grid element
 - `add_load(page, name=..., connection=..., ...)` — Add a load element
 - `add_inverter(page, name=..., connection=..., ...)` — Add an inverter element
-- `add_node(page, name=..., connection=..., ...)` — Add a node element
+- `add_junction(page, name=...)` — Add a junction element
+- `add_node(page, name=...)` — Add a node element
 - `verify_setup(page)` — Navigate to the integration and verify the setup
 
 ### Generating screenshots
@@ -481,7 +470,7 @@ Before opening a pull request:
 - [ ] Templates applied or intentionally adapted with justification in the PR description
 - [ ] No duplicate information (checked against primary references)
 - [ ] Technical details verified for accuracy (units, sensor behavior, implementation)
-- [ ] User-facing pages include Next Steps sections
+- [ ] User-facing pages include Next steps sections
 - [ ] Developer documentation focuses on architecture, not code reproduction
 
 Following these guidelines keeps HAEO documentation lean, accurate, and easy to maintain.

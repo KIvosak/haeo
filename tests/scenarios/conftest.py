@@ -1,9 +1,12 @@
 """Fixtures for centralized scenario tests."""
 
+from collections.abc import Iterator
 import json
 from pathlib import Path
-from typing import Any, TypedDict, TypeGuard
+from typing import TypedDict, TypeGuard
+from unittest.mock import PropertyMock, patch
 
+from homeassistant.util.json import JsonValueType
 import pytest
 
 from .syrupy_json_extension import ScenarioJSONExtension
@@ -19,6 +22,10 @@ def expand_diagnostics_scenario() -> None:
     - inputs.json
     - outputs.json
 
+    The unified file's top-level ``schema_version`` is asserted to match the
+    current ``DIAGNOSTICS_SCHEMA_VERSION`` and is not persisted into the split
+    fixtures (it is only meaningful at the top of an unmigrated capture).
+
     After splitting, the original scenario.json is deleted.
     """
     scenarios_dir = Path(__file__).parent
@@ -28,7 +35,6 @@ def expand_diagnostics_scenario() -> None:
         scenario_file = scenario_path / "scenario.json"
 
         if scenario_file.exists():
-            # Load the unified file
             with scenario_file.open() as f:
                 data = json.load(f)
 
@@ -36,8 +42,9 @@ def expand_diagnostics_scenario() -> None:
 
             # Validate structure
             required_keys = {"config", "environment", "inputs", "outputs"}
-            if required_keys <= diagnostics.keys() is False:
-                msg = f"Scenario file {scenario_file} missing required keys: {required_keys - diagnostics.keys()}"
+            missing = required_keys - diagnostics.keys()
+            if missing:
+                msg = f"Scenario file {scenario_file} missing required keys: {missing}"
                 raise ValueError(msg)
 
             # Write split files with consistent formatting
@@ -50,19 +57,19 @@ def expand_diagnostics_scenario() -> None:
             # Delete the unified file after successful split
             scenario_file.unlink()
 
-            print(f"Migrated {scenario_file.name} to split format in {scenario_path.name}")  # noqa: T201
+            print(f"Migrated {scenario_file.name} to split format in {scenario_path.name}")  # noqa: T201 (migration CLI output)
 
 
 class ScenarioData(TypedDict):
     """TypedDict for scenario data structure."""
 
-    config: dict[str, Any]
-    environment: dict[str, Any]
-    inputs: list[dict[str, Any]]
-    outputs: dict[str, dict[str, Any]]  # Dict with entity_id keys
+    config: dict[str, JsonValueType]
+    environment: dict[str, JsonValueType]
+    inputs: list[dict[str, JsonValueType]]
+    outputs: dict[str, dict[str, JsonValueType]]  # Dict with entity_id keys
 
 
-def is_scenario_data(value: Any) -> TypeGuard[ScenarioData]:
+def is_scenario_data(value: object) -> TypeGuard[ScenarioData]:
     """Type guard to validate scenario data structure."""
     if not isinstance(value, dict):
         return False
@@ -133,6 +140,22 @@ def scenario_data(scenario_path: Path) -> ScenarioData:
 
 
 @pytest.fixture
-def snapshot(snapshot):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN201
+def snapshot(snapshot):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN201 (pytest fixture override cannot add type hints without breaking syrupy)
     """Override the default snapshot fixture with custom ScenarioJSONExtension."""
     return snapshot.use_extension(ScenarioJSONExtension)
+
+
+@pytest.fixture
+def entity_registry_enabled_by_default() -> Iterator[None]:
+    """Enable every entity, including those disabled by default.
+
+    Scenario snapshots cover every output, so a change to a sensor that ships
+    disabled still shows up. Each sensor's ``advanced`` attribute in the
+    snapshot records whether it is disabled by default.
+    """
+    with patch(
+        "homeassistant.helpers.entity.Entity.entity_registry_enabled_default",
+        new_callable=PropertyMock,
+        return_value=True,
+    ):
+        yield

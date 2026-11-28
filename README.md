@@ -4,7 +4,7 @@
 
 # HAEO - Home Assistant Energy Optimizer
 
-[![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration) [![GitHub Release](https://img.shields.io/github/release/hass-energy/haeo.svg)](https://github.com/hass-energy/haeo/releases) [![License](https://img.shields.io/github/license/hass-energy/haeo.svg)](LICENSE) [![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://hass-energy.github.io/haeo/) [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-yellow.svg)](https://buymeacoffee.com/haeo.io)
+[![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration) [![GitHub Release](https://img.shields.io/github/release/hass-energy/haeo.svg)](https://github.com/hass-energy/haeo/releases) [![License](https://img.shields.io/github/license/hass-energy/haeo.svg)](LICENSE) [![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://haeo.io/latest/) [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-yellow.svg)](https://buymeacoffee.com/haeo.io)
 
 HAEO (Home Assistant Energy Optimizer) is a custom integration that optimizes your home's energy usage in real-time using linear programming.
 It helps you minimize energy costs by intelligently managing battery storage, solar generation, grid import/export, and loads based on electricity prices, forecasts, and system constraints.
@@ -37,65 +37,62 @@ This focused approach means:
 
 ## 📚 Documentation
 
-**[Read the full documentation →](https://hass-energy.github.io/haeo/)**
+**[Read the full documentation →](https://haeo.io/latest/)**
 
-- **[Installation Guide](https://hass-energy.github.io/haeo/user-guide/installation/)** - Get started with HAEO
-- **[Configuration Guide](https://hass-energy.github.io/haeo/user-guide/configuration/)** - Set up your energy system
-- **[Element Configuration](https://hass-energy.github.io/haeo/user-guide/elements/)** - Configure batteries, solar, grids, and loads
-- **[Mathematical Modeling](https://hass-energy.github.io/haeo/modeling/)** - Understand the optimization
-- **[Developer Guide](https://hass-energy.github.io/haeo/developer-guide/)** - Contribute to HAEO
-- **[API Reference](https://hass-energy.github.io/haeo/api/)** - Auto-generated API docs
+- **[Installation Guide](https://haeo.io/latest/user-guide/installation/)** - Get started with HAEO
+- **[Configuration Guide](https://haeo.io/latest/user-guide/configuration/)** - Set up your energy system
+- **[Element Configuration](https://haeo.io/latest/user-guide/elements/)** - Configure batteries, solar, grids, and loads
+- **[Mathematical Modeling](https://haeo.io/latest/modeling/)** - Understand the optimization
+- **[Developer Guide](https://haeo.io/latest/developer-guide/)** - Contribute to HAEO
 
 ## ✨ Features
 
 - **Real-time Optimization**: Continuously optimizes energy flow across all connected devices
 - **Multi-device Support**: Batteries, solar panels, grid connection, loads, and energy flows
+- **Power Policies**: Source→destination pricing so the optimizer values solar, grid, and battery flows differently ([guide](https://haeo.io/latest/walkthroughs/power-policies/))
 - **Price-based Optimization**: Minimizes costs using real-time and forecast electricity prices
 - **Solar Integration**: Optimizes solar generation with curtailment support
 - **Battery Management**: Smart charging/discharging based on prices and SOC constraints
 - **Flexible Configuration**: Easy-to-use UI configuration via Home Assistant
-- **Multiple Solver Support**: Choose from HiGHS, GLPK, CBC, and other linear programming solvers
+- **HiGHS Solver**: Fast, reliable linear programming via bundled `highspy` bindings
 - **Rich Sensors**: Power, energy, cost, and state of charge sensors for all devices
 
 ## 🎯 How It Works
 
-HAEO builds an energy network model from your configured devices.
-It uses linear programming to find the optimal power flow.
-This minimizes your total energy cost over a configurable time horizon (default 48 hours).
+HAEO builds an energy network model from your configured elements.
+It uses linear programming to find the optimal power flow that minimizes total energy cost over a **multi-resolution planning horizon** (fine resolution near-term, coarser intervals further out).
+
+Optimization runs when input data changes (debounced) and when the planning horizon advances, so recommendations stay current as prices and forecasts update.
+See the [configuration guide](https://haeo.io/latest/user-guide/configuration/) and [data updates guide](https://haeo.io/latest/user-guide/data-updates/) for details.
 
 ### The Optimization Process
 
 1. **Data Collection**: Gathers current state (battery SOC, prices) and forecasts (solar production, loads, price forecasts)
 2. **Network Modeling**: Builds a mathematical model representing your energy system with power flow constraints
 3. **Constraint Application**: Applies limits (battery capacity, charge rates, grid limits, etc.)
-4. **Cost Optimization**: Uses a linear programming solver to minimize total cost
-5. **Result Publishing**: Updates Home Assistant sensors with optimal power schedules
+4. **Cost Optimization**: Uses HiGHS to minimize total cost over the planning horizon
+5. **Result Publishing**: Updates Home Assistant sensors with current optimal power and forecast attributes
 
-### Supported Devices
+### Elements
 
-- **Battery**: Energy storage with configurable capacity, charge/discharge rates, and efficiency
-- **Grid**: Bi-directional grid with import/export limits and pricing
-- **Solar**: Solar generation with optional curtailment
-- **Constant Load**: Fixed power loads
-- **Forecast Load**: Variable loads with forecast data
-- **Node**: Virtual metering points for grouping energy flows
-- **Connection**: Power flow paths between devices with optional constraints
+Elements are the devices you add to describe your energy system.
+They store energy (such as home batteries and electric vehicles), generate it (such as solar), consume it (fixed and flexible loads), or exchange it with the grid.
+Connections and junctions route power between elements, and inverters convert between AC and DC.
+[Power policies](https://haeo.io/latest/walkthroughs/power-policies/) price energy by where it comes from and where it goes, for example cheap solar to your loads but paid solar to export.
+
+See the [elements documentation](https://haeo.io/latest/user-guide/elements/) for every element and how to configure it.
 
 ## 📦 Installation
 
-### HACS Installation (Recommended)
+### HACS installation (recommended)
+
+HAEO is published in the [default HACS store](https://github.com/hacs/default).
+You do not need to [add a custom repository](https://hacs.xyz/docs/faq/custom_repositories/).
+See the [installation guide](https://haeo.io/latest/user-guide/installation/) for step-by-step instructions.
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=hass-energy&repository=haeo&category=integration)
 
-1. Open HACS in your Home Assistant instance
-2. Click on "Integrations"
-3. Click the three dots in the top right corner
-4. Select "Custom repositories"
-5. Add this repository URL: `https://github.com/hass-energy/haeo`
-6. Select "Integration" as the category
-7. Click "Add"
-8. Search for "HAEO" and click "Download"
-9. Restart Home Assistant
+You can use the My Home Assistant link above to open HAEO directly in HACS, then download and restart Home Assistant.
 
 ### Manual Installation
 
@@ -110,91 +107,67 @@ This minimizes your total energy cost over a configurable time horizon (default 
 1. Go to **Settings** → **Devices & Services**
 2. Click **Add Integration**
 3. Search for **HAEO**
-4. Configure your network:
+4. Configure your hub:
     - **Name**: A unique name for your energy network
-    - **Horizon Hours**: Optimization time horizon (1-168 hours, default 48)
-    - **Period Minutes**: Time step for optimization (1-60 minutes, default 5)
-    - **Optimizer**: Choose your solver (HiGHS recommended)
+    - **Planning horizon**: Preset (2, 3, 5, or 7 days) or a forecast sensor whose forecast times set the periods
+    - **Advanced settings** (optional): Expose raw model elements
 
-### Adding Devices
+See the [configuration guide](https://haeo.io/latest/user-guide/configuration/#planning-horizon) for how to choose a planning horizon.
+After setup, **Configure** on the hub entry also offers the debounce window, forecast recording, and **Relax impossible plans**, which keeps planning when your forecasts ask for more than your system can do.
+See [editing hub settings](https://haeo.io/latest/user-guide/configuration/#editing-hub-settings) for details.
 
-After creating your network, you can add devices through the integration's options:
+### Adding Elements
 
-#### Battery Configuration
+After creating your hub, add elements from the hub integration card:
 
-- **Name**: Unique identifier for the battery
-- **Capacity**: Total energy capacity in kWh
-- **Current Charge Sensor**: Entity ID of sensor providing current SOC (%)
-- **Min/Max Charge Level**: Operating range (%)
-- **Max Charge/Discharge Power**: Power limits in kW
-- **Efficiency**: Round-trip efficiency (0-1, e.g., 0.95 for 95%)
-- **Charge/Discharge Costs**: Optional additional costs per kWh
+1. Open your **HAEO** integration
+2. Click the **menu button** (three vertical dots, top right) → **Add Entry**
+3. Choose an element type and complete the configuration flow
 
-#### Grid Configuration
-
-- **Name**: Identifier for grid
-- **Import/Export Limits**: Maximum power in kW (optional)
-- **Import/Export Prices**: Fixed prices OR forecast sensor entities
-    - Use live sensors for real-time pricing
-    - Use forecast sensors for time-of-use optimization
-
-#### Solar Configuration
-
-- **Name**: Identifier for solar system
-- **Forecast Sensors**: Entity IDs providing power forecast
-- **Curtailment**: Enable if you can curtail (reduce) solar output
-- **Production Price**: Value of generated electricity
-
-#### Load Configuration
-
-- **Constant Load**: Fixed power consumption in kW
-- **Forecast Load**: Variable load with forecast sensor entities
-
-#### Connections
-
-Define how energy flows between devices:
-
-- **Source/Target**: Connect two devices
-- **Min/Max Power**: Optional flow limits
-- Bidirectional flows use negative values
+Each element has its own page in the [elements documentation](https://haeo.io/latest/user-guide/elements/) describing its fields, for example the [battery](https://haeo.io/latest/user-guide/elements/battery/), [grid](https://haeo.io/latest/user-guide/elements/grid/), [solar](https://haeo.io/latest/user-guide/elements/solar/), and [load](https://haeo.io/latest/user-guide/elements/load/) pages.
 
 ## 📊 Sensors
 
-HAEO creates sensors for each device and the network:
+HAEO creates sensors for each element and for the optimizer itself.
 
-### Network Sensors
+### Optimizer sensors
 
-- **Optimization Cost**: Total optimized cost for the time horizon
-- **Optimization Status**: Success, failed, or pending
-- **Optimization Duration**: Time taken to solve (seconds)
+The **Optimizer** device reports on each optimization run:
 
-### Device Sensors
+- **Cost** (`sensor.optimizer_cost`): Total optimized cost over the planning horizon
+- **Status** (`sensor.optimizer_status`): Whether the last optimization succeeded
+- **Duration** (`sensor.optimizer_duration`): Time taken to solve, in seconds
 
-- **Power**: Current optimal power for each device (kW)
-- **Energy**: Current energy level (batteries, kWh)
-- **State of Charge**: Battery SOC (%)
+### Element sensors
 
+Each element reports its planned power, and storage elements also report stored energy and state of charge.
 Each sensor includes forecast attributes with timestamped future values.
+
+See [understanding optimization results](https://haeo.io/latest/user-guide/optimization/) for how to read these sensors.
 
 ## 🔧 Advanced Configuration
 
 ### Optimization Solver
 
-HAEO uses the **HiGHS** linear programming solver directly via the `highspy` Python bindings:
+HAEO uses the **HiGHS** linear programming solver via the `highspy` Python bindings.
+HiGHS is the only supported solver and is bundled with the integration (no external binaries required).
 
-- **Fast**: High-performance open-source solver
-- **Reliable**: Industry-standard optimization engine
-- **Integrated**: Direct Python bindings with no external dependencies
-- **Efficient**: Optimized for large-scale linear and mixed-integer programming
+### Planning Horizon
 
-### Time Horizon and Resolution
+HAEO divides the planning horizon into periods of varying length:
 
-- **Shorter horizons** (12-24h): Faster optimization, less lookahead
-- **Longer horizons** (48-168h): Better long-term decisions, slower solve
-- **Smaller periods** (5min): Higher resolution, more variables
-- **Larger periods** (15-60min): Faster solve, coarser control
+- **Near-term periods** (for example, 1-minute intervals): Higher resolution for immediate decisions
+- **Long-term periods** (for example, 30–60 minute intervals): Coarser lookahead when distant forecasts are less reliable
 
-Balance these based on your hardware and use case.
+Presets cover 2, 3, 5, or 7 days with this layout.
+For a different layout, choose a forecast sensor whose forecast times mark each period boundary.
+
+Tuning tips:
+
+- Use a **shorter preset** or a forecast sensor with fewer periods for faster solves
+- Use a **longer preset** for more multi-day lookahead
+
+See the [planning horizon section](https://haeo.io/latest/user-guide/configuration/#planning-horizon) in the documentation.
 
 ## 📈 Example Use Cases
 

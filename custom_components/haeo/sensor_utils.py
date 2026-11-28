@@ -1,38 +1,44 @@
 """Utility functions for extracting and processing sensor data."""
 
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 import math
-from typing import Any, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from _typeshed import ConvertibleToFloat
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, ELEMENT_TYPE_NETWORK, OUTPUT_NAME_HORIZON, OUTPUT_NAME_OPTIMIZATION_DURATION
-from .entities.device import build_device_identifier
+from .unique_id import element_output_unique_id, hub_unique_id
+from .util import network_subentry
 
-# Default decimal places for values without a unit
-_DEFAULT_DECIMAL_PLACES = 4
+# Target significant figures for rounding.
+# Using 3 sig figs ensures cross-platform LP solver degeneracy (different optimal
+# vertices with the same cost) rounds to the same value on all architectures.
+_TARGET_SIG_FIGS = 3
 
-# Target significant figures for rounding
-_TARGET_SIG_FIGS = 4
+# Significant figures a value is first snapped to: far finer than the target,
+# but coarse enough to absorb the floating-point noise in a solver's result.
+_NOISE_SIG_FIGS = 9
 
 
 class ForecastItem(TypedDict):
     """Single forecast point in sensor attributes."""
 
-    time: str  # ISO format after as_dict() serialization
+    time: datetime | str  # datetime in live state; ISO string once JSON-serialized
     value: float | str  # Numeric or status string (e.g., "success")
 
 
-class SensorAttributes(TypedDict, total=False):
-    """Attributes dict for HAEO sensors.
-
-    Uses total=False since not all attributes are always present.
-    Other Home Assistant attributes pass through as additional keys.
-    """
-
-    unit_of_measurement: str | None
-    forecast: list[ForecastItem]
+# Live Home Assistant state attributes pass through to snapshots as-is (minus
+# internal-only keys), so arbitrary keys appear alongside well-known entries
+# such as "unit_of_measurement" and "forecast". Downstream consumers (the
+# forecast card, scenario snapshots) rely on that full set, which a closed
+# TypedDict cannot describe.
+SensorAttributes = dict[str, object]
 
 
 class SensorStateDict(TypedDict):
@@ -43,16 +49,49 @@ class SensorStateDict(TypedDict):
     attributes: SensorAttributes
 
 
-def _get_decimal_places(max_abs_value: float) -> int:
-    """Calculate decimal places needed for approximately 4 significant figures."""
-    if max_abs_value == 0:
-        return _DEFAULT_DECIMAL_PLACES
+def snap_noise(value: float) -> float:
+    """Read a value at _NOISE_SIG_FIGS, dropping floating-point noise but keeping every digit it was given."""
+    return float(f"{value:.{_NOISE_SIG_FIGS}g}") + 0.0  # +0.0 normalizes -0.0
 
-    magnitude = math.floor(math.log10(max_abs_value))
+
+def _round_decimal(value: float, decimal_places: int) -> float:
+    """Round a value half away from zero to decimal_places, the same on every platform.
+
+    Solver results differ across platforms by noise around 1e-13 relative.
+    That decides how a value lying exactly on a rounding midpoint, such as an
+    18.25 kWh trip delivered in full, rounds when the binary float is rounded
+    directly. Reading the value at _NOISE_SIG_FIGS first removes the noise,
+    and rounding that decimal half away from zero settles the midpoint.
+
+    A negative ``decimal_places`` rounds to tens, hundreds, etc.
+    """
+    snapped = Decimal(f"{value:.{_NOISE_SIG_FIGS}g}")
+    rounded = snapped.quantize(Decimal(1).scaleb(-decimal_places), rounding=ROUND_HALF_UP)
+    return float(rounded) + 0.0  # +0.0 normalizes -0.0
+
+
+def round_sig(value: float) -> float:
+    """Round a value to _TARGET_SIG_FIGS significant figures.
+
+    Returns 0.0 for zero input.
+    """
+    if value == 0:
+        return 0.0
+    return _round_decimal(value, _TARGET_SIG_FIGS - math.floor(math.log10(abs(value))) - 1)
+
+
+def _entity_decimal_places(max_abs: float) -> int:
+    """Decimal places for an entity based on its largest absolute value.
+
+    Returns 0 when max_abs is zero (no numeric values to constrain).
+    """
+    if max_abs == 0:
+        return 0
+    magnitude = math.floor(math.log10(max_abs))
     return max(0, _TARGET_SIG_FIGS - (magnitude + 1))
 
 
-def _try_parse_float(value: Any) -> float | None:
+def _try_parse_float(value: "ConvertibleToFloat") -> float | None:
     """Try to parse a value as float, returning None if not possible."""
     try:
         return float(value)
@@ -61,60 +100,42 @@ def _try_parse_float(value: Any) -> float | None:
 
 
 def _apply_smart_rounding(output_sensors: dict[str, SensorStateDict]) -> None:
-    """Apply intelligent rounding to numeric values in output sensors.
+    """Round numeric values in output sensors to a precision set by each entity's scale.
 
-    Analyzes all numeric values by unit and rounds them to approximately 4 significant figures,
-    reducing noise from floating-point precision while preserving measurement accuracy.
+    The entity's largest absolute value, rounded to _TARGET_SIG_FIGS sig figs
+    so that it is the same on all platforms, determines the decimal places
+    for _TARGET_SIG_FIGS sig figs at that magnitude. Every value in the entity
+    is rounded once to that precision. This suppresses noise-floor values
+    with meaningless low-order digits, and keeps small values within a series
+    from retaining more precision than the series scale warrants.
 
-    Modifies output_sensors in place by rounding:
-    - State values (if numeric strings)
-    - Forecast values in attributes (if present and numeric)
-
-    Args:
-        output_sensors: Dict mapping entity_id to sensor state dict.
-
+    Modifies output_sensors in place.
     """
-    # First pass: gather all numeric values by unit
-    unit_values: dict[str | None, list[float]] = {}
-
     for entity_data in output_sensors.values():
-        unit = entity_data["attributes"].get("unit_of_measurement")
-        if unit not in unit_values:
-            unit_values[unit] = []
-
-        # Collect state value if numeric
         state_val = _try_parse_float(entity_data["state"])
-        if state_val is not None:
-            unit_values[unit].append(abs(state_val))
 
-        # Collect forecast values
-        for item in entity_data["attributes"].get("forecast", []):
+        forecast_values: list[tuple[ForecastItem, float]] = []
+        forecast_attr = entity_data["attributes"].get("forecast")
+        forecast_items: list[ForecastItem] = forecast_attr if isinstance(forecast_attr, list) else []
+        for item in forecast_items:
             val = _try_parse_float(item.get("value"))
             if val is not None:
-                unit_values[unit].append(abs(val))
+                forecast_values.append((item, val))
 
-    # Calculate decimal places for each unit
-    unit_decimal_places: dict[str | None, int] = {
-        unit: _get_decimal_places(max(values)) if values else _DEFAULT_DECIMAL_PLACES
-        for unit, values in unit_values.items()
-    }
-
-    # Second pass: apply rounding to all numeric values
-    for entity_data in output_sensors.values():
-        unit = entity_data["attributes"].get("unit_of_measurement")
-        decimal_places = unit_decimal_places.get(unit, _DEFAULT_DECIMAL_PLACES)
-
-        # Round the state if it's numeric
-        state_val = _try_parse_float(entity_data["state"])
+        abs_values = [abs(round_sig(v)) for _, v in forecast_values]
         if state_val is not None:
-            rounded_val = round(state_val, decimal_places) + 0.0  # Makes -0.0 into 0.0
-            entity_data["state"] = str(rounded_val)
+            abs_values.append(abs(round_sig(state_val)))
 
-        # Round forecast values
-        for item in entity_data["attributes"].get("forecast", []):
-            val = _try_parse_float(item.get("value"))
-            if val is not None:
-                item["value"] = round(val, decimal_places) + 0.0  # Makes -0.0 into 0.0
+        if not abs_values:
+            continue
+
+        dp = _entity_decimal_places(max(abs_values))
+
+        if state_val is not None:
+            entity_data["state"] = str(_round_decimal(state_val, dp))
+
+        for item, val in forecast_values:
+            item["value"] = _round_decimal(val, dp)
 
 
 def get_duration_sensor_entity_id(hass: HomeAssistant, config_entry: ConfigEntry) -> str | None:
@@ -122,14 +143,12 @@ def get_duration_sensor_entity_id(hass: HomeAssistant, config_entry: ConfigEntry
 
     Returns None if the sensor hasn't been created yet (no optimization has ever run).
     """
-    network_subentry = next(
-        (s for s in config_entry.subentries.values() if s.subentry_type == ELEMENT_TYPE_NETWORK),
-        None,
+    unique_id = element_output_unique_id(
+        config_entry.entry_id,
+        network_subentry(config_entry).subentry_id,
+        ELEMENT_TYPE_NETWORK,
+        OUTPUT_NAME_OPTIMIZATION_DURATION,
     )
-    if network_subentry is None:
-        return None
-    device_id = build_device_identifier(config_entry, network_subentry, ELEMENT_TYPE_NETWORK)[1]
-    unique_id = f"{device_id}_{OUTPUT_NAME_OPTIMIZATION_DURATION}"
     return er.async_get(hass).async_get_entity_id("sensor", DOMAIN, unique_id)
 
 
@@ -138,7 +157,7 @@ def get_horizon_sensor_entity_id(hass: HomeAssistant, config_entry: ConfigEntry)
 
     Returns None if the sensor hasn't been created yet.
     """
-    unique_id = f"{config_entry.entry_id}_{OUTPUT_NAME_HORIZON}"
+    unique_id = hub_unique_id(config_entry.entry_id, OUTPUT_NAME_HORIZON)
     return er.async_get(hass).async_get_entity_id("sensor", DOMAIN, unique_id)
 
 
@@ -146,14 +165,12 @@ def get_output_sensors(hass: HomeAssistant, config_entry: ConfigEntry) -> dict[s
     """Get all output sensors created by this config entry.
 
     Returns a dict mapping entity_id to a cleaned sensor state dict.
-    Uses State.as_dict() to get complete state information including:
-    - entity_id, state, attributes, last_changed, last_updated, context
-
-    Unstable fields that are removed:
-    - last_changed, last_updated, context (timestamp-based, not relevant for snapshot comparison)
+    Each entry includes entity_id, state, and the live state attributes with
+    internal-only keys (field_path) removed. Timestamp and context fields from
+    live state are not included.
 
     Numeric values are rounded intelligently based on their unit's maximum absolute value
-    to provide approximately 4 significant figures, reducing noise from floating-point precision.
+    to provide approximately 3 significant figures, reducing noise from floating-point precision.
     """
     entity_registry = er.async_get(hass)
 
@@ -170,23 +187,15 @@ def get_output_sensors(hass: HomeAssistant, config_entry: ConfigEntry) -> dict[s
         if state is None:
             continue
 
-        # Get complete state as dict and create mutable copy
-        state_dict = dict(state.as_dict())
+        attributes: SensorAttributes = dict(state.attributes)
+        # Drop internal-only attributes to keep snapshots stable.
+        attributes.pop("field_path", None)
 
-        # Make attributes dict mutable and remove unstable fields
-        if "attributes" in state_dict and isinstance(state_dict["attributes"], dict):
-            state_dict["attributes"] = dict(state_dict["attributes"])
-            # Drop internal-only attributes to keep snapshots stable.
-            state_dict["attributes"].pop("field_path", None)
-
-        # Remove timestamp-based fields that aren't relevant for functional comparison
-        state_dict.pop("last_changed", None)
-        state_dict.pop("last_updated", None)
-        state_dict.pop("last_reported", None)
-        state_dict.pop("context", None)
-
-        # Cast to SensorStateDict after cleaning (state.as_dict() has extra fields we removed)
-        output_sensors[entity_entry.entity_id] = cast("SensorStateDict", state_dict)
+        output_sensors[entity_entry.entity_id] = {
+            "entity_id": state.entity_id,
+            "state": state.state,
+            "attributes": attributes,
+        }
 
     # Apply smart rounding to all numeric values
     _apply_smart_rounding(output_sensors)

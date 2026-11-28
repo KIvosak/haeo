@@ -1,0 +1,6 @@
+coverage
+dist
+node_modules
+storybook-static
+previews/*.tmp.svg
+tests/visual/results

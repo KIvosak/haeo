@@ -38,12 +38,20 @@ That count is the minimum required for a correct policy representation.
 
 ### Algorithm
 
-After VLAN assignment, compute which connections actually need each VLAN.
+After VLAN assignment, compute which connections actually need each VLAN using directed reachability.
 
 For each non-zero VLAN, identify the source nodes assigned to that VLAN.
-Identify destination nodes that policies allow for that VLAN's signature class.
-Compute the set of path connections between those source and destination sets.
-Assign the VLAN only to those reachable connections.
+Compute forward reachability from those sources (following connection direction) and backward reachability from *all* sink nodes (reverse direction).
+Assign the VLAN only to connections whose endpoints appear in both the forward and backward reachable sets.
+
+Reachability targets every sink in the network, not just the destinations named by policies for that VLAN.
+A policy restricts where tagged flow is *priced* — it does not restrict where tagged flow may physically terminate.
+If the subgraph were narrowed to policy destinations only, a tagged source would be unable to serve an ordinary sink directly whenever the policy destination's capacity was exhausted, and the solver would be forced to launder power through storage to shed the tag.
+Pricing placement (Step 8 of the compilation pipeline) still uses the source-to-policy-destination cut, so non-destination sinks remain policy-free while retaining a direct path.
+
+Forward reachability is also *sink-absorbing* and *source-excluding*: traversal stops at each sink (except the VLAN's own sources), and edges whose target is one of the VLAN's own sources are dropped.
+Together these rules mean a tag never leaves a sink, never re-enters its origin, and therefore cannot be laundered through storage to avoid tag-scoped pricing.
+See [Node roles and policy scope](../modeling/tagged-power.md#node-roles-and-policy-scope) for the user-facing framing and [Step 4](policy-compilation.md#step-4-reachability-analysis) of the compilation pipeline for the implementation.
 
 ### Savings pattern
 
@@ -54,13 +62,14 @@ Assign the VLAN only to those reachable connections.
 | Tree         | $C \times K$          | $K \times avg\_path\_length$ |
 
 Savings are largest when each VLAN only traverses part of the network.
+Expanding targets from policy destinations to all sinks slightly reduces pruning when a source has few policy destinations but many other sinks; the trade-off is sound LP semantics.
 
 ## Combined pipeline
 
 1. Compute policy signatures for all source nodes.
 2. Merge identical signatures into one VLAN assignment map.
 3. Initialize all connections with VLAN 0.
-4. For each non-zero VLAN, run reachability between matched sources and destinations.
+4. For each non-zero VLAN, run reachability between matched sources and all sink nodes.
 5. Add that VLAN only to reachable connections.
 
 ## Worked examples
@@ -72,12 +81,12 @@ Nodes: Grid, Solar, Battery, Load
 Policy: Grid -> Load: $0.05
 ```
 
-| Step           | Result                                                    |
-| -------------- | --------------------------------------------------------- |
-| Signatures     | Grid={(Load,0.05,None)}, Solar={}, Battery={}, Load={}    |
-| VLANs          | Grid=1, others=0, K=2                                     |
-| Naive baseline | K=5 (one per node plus default)                           |
-| Reachability   | VLAN 1 appears only on path connections from Grid to Load |
+| Step           | Result                                                             |
+| -------------- | ------------------------------------------------------------------ |
+| Signatures     | Grid={(Load,0.05,None)}, Solar={}, Battery={}, Load={}             |
+| VLANs          | Grid=1, others=0, K=2                                              |
+| Naive baseline | K=5 (one per node plus default)                                    |
+| Reachability   | VLAN 1 appears only on directed path connections from Grid to Load |
 
 ### Four nodes, two policies, same price
 
@@ -98,8 +107,8 @@ Policy 2: Solar -> Load: $0.05
 Policy: * -> Load: $0.05
 ```
 
-All sources get signature `{(Load,0.05,None)}`.
-All sources merge into VLAN 1.
+All source-capable nodes get signature `{(Load,0.05,None)}`.
+All source-capable nodes merge into VLAN 1.
 `K=2` regardless of node count.
 
 ## Complexity

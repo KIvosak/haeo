@@ -1,57 +1,107 @@
 """Data update coordinator for the Home Assistant Energy Optimizer integration."""
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON, EntityCategory, UnitOfTime
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import EventStateChangedData, async_call_later, async_track_state_change_event
-from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
-import numpy as np
+from homeassistant.util.json import JsonValueType
 
 from custom_components.haeo.const import (
     DOMAIN,
     ELEMENT_TYPE_NETWORK,
+    OPTIMIZATION_STATUS_DEGRADED,
     OPTIMIZATION_STATUS_FAILED,
     OPTIMIZATION_STATUS_PENDING,
     OPTIMIZATION_STATUS_SUCCESS,
     OUTPUT_NAME_OPTIMIZATION_COST,
     OUTPUT_NAME_OPTIMIZATION_DURATION,
-    OUTPUT_NAME_OPTIMIZATION_STATUS,
     NetworkOutputName,
 )
+from custom_components.haeo.core.adapters.network_builder import (
+    ElementUpdater,
+    build_element_updaters,
+    build_network,
+    periods_in_hours,
+)
 from custom_components.haeo.core.adapters.registry import ELEMENT_TYPES
-from custom_components.haeo.core.const import CONF_DEBOUNCE_SECONDS, CONF_ELEMENT_TYPE, DEFAULT_DEBOUNCE_SECONDS
+from custom_components.haeo.core.const import (
+    CONF_DEBOUNCE_SECONDS,
+    CONF_ELEMENT_TYPE,
+    CONF_INPUT_HOLD_SECONDS,
+    CONF_RELAX_INFEASIBLE,
+    DEFAULT_DEBOUNCE_SECONDS,
+    DEFAULT_INPUT_HOLD_SECONDS,
+)
 from custom_components.haeo.core.context import OptimizationContext
-from custom_components.haeo.core.data.forecast_times import tiers_to_periods_seconds
-from custom_components.haeo.core.data.loader.config_loader import load_element_config as _core_load_element_config
-from custom_components.haeo.core.data.loader.config_loader import load_element_configs
-from custom_components.haeo.core.model import ModelOutputName, Network, OutputData, OutputType
+from custom_components.haeo.core.data.loader.config_loader import load_element_config_from_values
+from custom_components.haeo.core.data.loader.extractors.haeo import InterpolationMode
+from custom_components.haeo.core.model import ModelOutputName, Network, OutputData, OutputType, SolverError
+from custom_components.haeo.core.model.infeasibility import InfeasibleError, RowLabel, listing
+from custom_components.haeo.core.model.topology import serialize_topology
 from custom_components.haeo.core.schema.elements import ElementConfigData, ElementConfigSchema
-from custom_components.haeo.core.schema.util import extract_unit_parts
 from custom_components.haeo.core.state import EntityState
-from custom_components.haeo.core.units import PRICE_UNIT_SPEC
-from custom_components.haeo.elements import ElementDeviceName, ElementOutputName, collect_element_subentries
+from custom_components.haeo.core.units import currency_symbol, localize_currency, price_currency
+from custom_components.haeo.elements import (
+    ElementDeviceName,
+    ElementOutputName,
+    collect_element_subentries,
+    get_element_configs,
+)
 from custom_components.haeo.flows import HUB_SECTION_ADVANCED
-from custom_components.haeo.ha_state_machine import HomeAssistantStateMachine
-from custom_components.haeo.repairs import dismiss_optimization_failure_issue
+from custom_components.haeo.horizon import HorizonManager
+from custom_components.haeo.input_stores import (
+    DegradedInput,
+    degraded_inputs,
+    raise_for_rejected_input,
+    unavailable_input_placeholders,
+    unavailable_input_sources,
+)
+from custom_components.haeo.repairs import (
+    create_optimization_infeasible_issue,
+    create_optimization_persistent_failure_issue,
+    create_optimization_relaxed_issue,
+    dismiss_optimization_failure_issue,
+    optimization_infeasible_issue_raised,
+    optimization_relaxed_issue_raised,
+    sync_input_issues,
+    sync_mixed_price_currencies_issue,
+)
+from custom_components.haeo.services import async_save_diagnostics
+from custom_components.haeo.util import network_subentry
 
-from . import network as network_module
+from .network import evaluate_network_connectivity
 
 if TYPE_CHECKING:
-    from custom_components.haeo import HaeoConfigEntry, HaeoRuntimeData, InputEntity
-    from custom_components.haeo.horizon import HorizonManager
+    from custom_components.haeo import HaeoConfigEntry, HaeoRuntimeData
+    from custom_components.haeo.core.data.input_store import InputStore, InputValue
+    from custom_components.haeo.elements import InputFieldPath
+    from custom_components.haeo.input_stores import InputStoreKey
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long optimizations must keep failing before HAEO raises a repair issue, so a
+# brief failure, such as an input that is unavailable for a moment, does not raise one
+FAILURE_SECONDS_BEFORE_REPAIR_ISSUE = 300
+
+
+class ReportedUpdateFailed(UpdateFailed):
+    """An optimization failure that raises a repair issue of its own.
+
+    The general optimization failure issue is not raised for it, so the user
+    sees one issue that names the cause rather than two.
+    """
 
 
 class ForecastPoint(TypedDict):
@@ -64,7 +114,7 @@ class ForecastPoint(TypedDict):
     """
 
     time: datetime
-    value: Any
+    value: float | str
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,12 +125,17 @@ class CoordinatorOutput:
     unit: str | None
     state: StateType | None
     forecast: list[ForecastPoint] | None
+    # How the forecast varies between its points, when it is not linear
+    interpolation_mode: InterpolationMode | None = None
     direction: Literal["+", "-"] | None = None
     entity_category: EntityCategory | None = None
     device_class: SensorDeviceClass | None = None
     state_class: SensorStateClass | None = None
     options: tuple[str, ...] | None = None
     advanced: bool = False
+    priority: int | None = None
+    fixed: bool = False
+    display_precision: int | None = None
 
 
 DEVICE_CLASS_MAP: dict[OutputType, SensorDeviceClass] = {
@@ -107,6 +162,7 @@ STATE_CLASS_MAP: dict[OutputType, SensorStateClass | None] = {
 STATUS_OPTIONS: tuple[str, ...] = tuple(
     sorted(  # Keep a stable order for enum options in Home Assistant UI
         {
+            OPTIMIZATION_STATUS_DEGRADED,
             OPTIMIZATION_STATUS_FAILED,
             OPTIMIZATION_STATUS_PENDING,
             OPTIMIZATION_STATUS_SUCCESS,
@@ -123,37 +179,49 @@ def detect_currency_symbol(
     """Detect the user's currency symbol from source entity units.
 
     Scans entity states for a price-like unit (e.g. ``£/kWh``) and returns the
-    currency prefix. Falls back to the configured currency when no price entity
-    is found, and then ``$`` if no configured currency is available.
+    currency prefix, or the main currency of a minor unit such as ``p/kWh``.
+    Cents written as ``c/kWh`` name no currency and are skipped. Falls back to
+    the configured currency when no price entity names one, and then ``$`` if
+    no configured currency is available. A currency code such as ``EUR`` reads
+    as its symbol, so every spelling of a currency shows the same way.
     """
     for state in source_states.values():
-        unit = state.attributes.get("unit_of_measurement")
-        if isinstance(unit, str):
-            for spec in PRICE_UNIT_SPEC:
-                parts = extract_unit_parts(unit, spec)
-                if parts is not None:
-                    return parts[0]
-    return fallback_currency or "$"
+        if (currency := price_currency(state.attributes.get("unit_of_measurement"))) is not None:
+            return currency_symbol(currency)
+    return currency_symbol(fallback_currency) if fallback_currency else "$"
 
 
-def _localize_currency(unit: str | None, currency_sym: str) -> str | None:
-    """Replace the ``$`` placeholder in a unit string with the detected currency symbol.
+def price_currency_sources(source_states: Mapping[str, "EntityState"]) -> dict[str, list[str]]:
+    """Group the source entities that report a price by the currency they report it in.
 
-    The model and adapter layers use ``$`` as a conventional placeholder for
-    monetary values (e.g. ``$/kWh``, ``$/kW``, ``$``).  At the coordinator
-    boundary we substitute it with the currency symbol detected from the
-    user's price sensor data so that sensors display correctly.
+    A currency code and its symbol, such as ``EUR`` and ``€``, group together.
+    Cents written as ``c/kWh`` name no currency and are left out.
     """
-    if unit is None:
+    sources: dict[str, list[str]] = {}
+    for entity_id, state in source_states.items():
+        if (currency := price_currency(state.attributes.get("unit_of_measurement"))) is not None:
+            sources.setdefault(currency_symbol(currency), []).append(entity_id)
+    return sources
+
+
+def forecast_datetimes(timestamps: Sequence[float]) -> tuple[datetime, ...] | None:
+    """Convert horizon timestamps to datetimes in Home Assistant's time zone.
+
+    Every output sensor's forecast shares these times, so they are converted once
+    per optimization. Returns None when a timestamp is outside the supported range.
+    """
+    local_tz = dt_util.get_default_time_zone()
+    try:
+        return tuple(datetime.fromtimestamp(timestamp, tz=local_tz) for timestamp in timestamps)
+    except ValueError:
         return None
-    return unit.replace("$", currency_sym)
 
 
-def _build_coordinator_output(
+def build_coordinator_output(
     output_name: ElementOutputName,
     output_data: OutputData,
     *,
-    forecast_times: tuple[float, ...] | None,
+    forecast_times: tuple[datetime, ...] | None,
     currency_sym: str,
 ) -> CoordinatorOutput:
     """Convert model output values into coordinator state and forecast.
@@ -169,61 +237,74 @@ def _build_coordinator_output(
       These have n+1 values representing the state at each time boundary.
       Use all n+1 timestamps.
 
-    The forecast_times tuple contains n+1 timestamps (all boundaries).
-    Each output type zips its values with however many timestamps it needs.
+    The forecast_times tuple contains n+1 datetimes (all boundaries), from
+    ``forecast_datetimes``. Each output type zips its values with however
+    many times it needs.
 
-    Example with 3 periods of 300 seconds starting at t=0:
-      - forecast_times: [0, 300, 600, 900] (n+1 = 4 boundaries)
-      - Interval values (n=3): zip with [0, 300, 600]
-      - Boundary values (n=4): zip with [0, 300, 600, 900]
+    Example with 3 periods of 5 minutes starting at 12:00:
+      - forecast_times: [12:00, 12:05, 12:10, 12:15] (n+1 = 4 boundaries)
+      - Interval values (n=3): zip with [12:00, 12:05, 12:10]
+      - Boundary values (n=4): zip with [12:00, 12:05, 12:10, 12:15]
+
+    Interval forecasts carry the previous interpolation mode, so a HAEO input
+    reading one holds each value across its period rather than ramping.
     """
 
     values = tuple(output_data.values)
-    if not values:
+    if output_data.state is not None:
+        state = output_data.state
+    elif not values:
         state = None
     elif output_data.state_last:
         state = values[-1]
     else:
         state = values[0]
     forecast: list[ForecastPoint] | None = None
+    interpolation_mode: InterpolationMode | None = None
 
     if forecast_times and len(values) > 1:
-        try:
-            # Convert timestamps to localized datetime objects using HA's configured timezone
-            local_tz = dt_util.get_default_time_zone()
-            # Zip values with available timestamps - interval values use n_periods timestamps,
-            # boundary values use all n_periods+1 timestamps (strict=False handles both)
-            forecast = [
-                ForecastPoint(time=datetime.fromtimestamp(timestamp, tz=local_tz), value=value)
-                for timestamp, value in zip(forecast_times, values, strict=False)
-            ]
-        except ValueError:
-            forecast = None
+        # Interval values use n_periods times and boundary values use all n_periods+1
+        if len(values) not in (len(forecast_times) - 1, len(forecast_times)):
+            msg = (
+                f"Output {output_name!r} has {len(values)} values for {len(forecast_times)} forecast times; "
+                f"expected {len(forecast_times) - 1} interval values or {len(forecast_times)} boundary values"
+            )
+            raise ValueError(msg)
+        forecast = [
+            ForecastPoint(time=time, value=value)
+            for time, value in zip(forecast_times[: len(values)], values, strict=True)
+        ]
+        if len(values) < len(forecast_times):
+            interpolation_mode = InterpolationMode.PREVIOUS
 
     return CoordinatorOutput(
         type=output_data.type,
-        unit=_localize_currency(output_data.unit, currency_sym),
+        unit=localize_currency(output_data.unit, currency_sym),
         state=state,
         forecast=forecast,
+        interpolation_mode=interpolation_mode,
         direction=output_data.direction,
-        entity_category=(EntityCategory.DIAGNOSTIC if output_name == OUTPUT_NAME_OPTIMIZATION_DURATION else None),
+        entity_category=EntityCategory.DIAGNOSTIC if output_data.diagnostic else None,
         device_class=DEVICE_CLASS_MAP.get(output_data.type),
         state_class=STATE_CLASS_MAP.get(output_data.type),
         options=(STATUS_OPTIONS if output_data.type == OutputType.STATUS else None),
         advanced=output_data.advanced,
+        priority=output_data.priority,
+        fixed=output_data.fixed,
+        display_precision=output_data.display_precision,
     )
 
 
-def _build_optimization_context(
-    hub_config: Mapping[str, Any],
+def build_optimization_context(
+    hub_config: Mapping[str, object],
     participant_configs: Mapping[str, ElementConfigSchema],
-    input_entities: Mapping[Any, "InputEntity"],
-    horizon_manager: "HorizonManager",
+    input_stores: Mapping["InputStoreKey", "InputStore"],
+    horizon_manager: HorizonManager,
 ) -> OptimizationContext:
     """Build an optimization context by pulling from existing sources."""
     source_states: dict[str, EntityState] = {}
-    for entity in input_entities.values():
-        source_states.update(entity.captured_source_states)
+    for store in input_stores.values():
+        source_states.update(store.captured_source_states)
 
     horizon_start = horizon_manager.current_start_time
     if horizon_start is None:
@@ -256,6 +337,9 @@ class CoordinatorData:
     completed_at: datetime
     """When the optimization completed."""
 
+    degraded_inputs: dict["InputStoreKey", DegradedInput] = field(default_factory=dict)
+    """Inputs the optimization used a reading held past the hold for, with the sources held."""
+
 
 class HaeoDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
     """Data update coordinator for HAEO integration.
@@ -272,32 +356,76 @@ class HaeoDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
     - No time-based updates - driven entirely by input entity changes
     """
 
-    # Refine config entry type to not be optional
-    config_entry: ConfigEntry
+    config_entry: "HaeoConfigEntry"
 
-    def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry) -> None:
-        """Initialize the coordinator."""
-        # Network will be created in async_initialize().
-        # Typed as Network (not optional) since it's guaranteed to exist after initialization.
-        # Tests may set this manually before the first optimization.
-        self.network: Network = None  # type: ignore[assignment]
+    def __init__(self, hass: HomeAssistant, config_entry: "HaeoConfigEntry") -> None:
+        """Initialize the coordinator for an entry whose runtime data is already set.
 
-        # Build participant configs and track subentry IDs
-        self._participant_configs: dict[str, ElementConfigSchema] = {}
-        self._participant_subentry_ids: dict[str, str] = {}  # element_name -> subentry_id
+        Raises:
+            RuntimeError: When the entry has no runtime data.
 
-        for participant in collect_element_subentries(config_entry):
-            self._participant_configs[participant.name] = participant.config
-            self._participant_subentry_ids[participant.name] = participant.subentry.subentry_id
+        """
+        if config_entry.runtime_data is None:
+            msg = "The config entry's runtime data must be set before its coordinator is created"
+            raise RuntimeError(msg)
+        self._runtime_data: HaeoRuntimeData = config_entry.runtime_data
+
+        # Built by async_initialize, once every input has loaded
+        self._network: Network | None = None
+        self._element_updaters: dict[str, ElementUpdater] = {}
+        # The network's outputs are keyed by its subentry's title, which its sensors look them up by
+        self._network_subentry_title = network_subentry(config_entry).title
+        self.topology: dict[str, JsonValueType] = {}  # Serialized topology for frontend
+
+        # Snapshot the participant structure (which elements exist and the shape
+        # of each, including list fields like policy rules) taken from the same
+        # subentry view that built the input stores. Field *values* are read live
+        # from the stores at optimization time, so value edits still apply; only
+        # the structure is fixed. Structural changes always trigger a reload,
+        # which rebuilds both the stores and this snapshot together. Reading the
+        # structure live instead would let a subentry committed during setup's
+        # awaits (which schedules its own reload) leak in without matching
+        # stores, breaking config assembly.
+        self._participant_configs: dict[str, ElementConfigSchema] = get_element_configs(
+            config_entry,
+            {
+                participant.name: participant.subentry.subentry_id
+                for participant in collect_element_subentries(config_entry)
+            },
+        )
 
         # Custom debouncing state
         advanced_data = config_entry.data.get(HUB_SECTION_ADVANCED, {})
         self._debounce_seconds = float(advanced_data.get(CONF_DEBOUNCE_SECONDS, DEFAULT_DEBOUNCE_SECONDS))
+        self._relax_infeasible: bool = advanced_data.get(CONF_RELAX_INFEASIBLE, False)
+        # When the last optimization started or ended, on the monotonic clock, so the
+        # debounce window holds when the wall clock is set back
         self._last_optimization_time: float | None = None
         self._debounce_timer: CALLBACK_TYPE | None = None
-        self._pending_refresh: bool = False
-        self._optimization_in_progress: bool = False  # Prevent concurrent optimizations
-        self._pending_element_updates: dict[str, ElementConfigData] = {}
+        # The optimization requested in this event loop pass, which starts on the next iteration
+        self._pending_optimization: asyncio.Task[None] | None = None
+        # Held while an optimization runs, so optimizations never overlap
+        self._optimization_lock = asyncio.Lock()
+        # How many optimizations are waiting for the running one to end
+        self._waiting_optimizations = 0
+        # Whether an optimization is wanted without waiting out the debounce window
+        self._skip_debounce = False
+        # Optimize actions waiting for the result of the next optimization to start
+        self._result_waiters: list[asyncio.Future[None]] = []
+        # Whether an optimization was requested that no optimization has started reading inputs for since
+        self._rerun_wanted: bool = False
+        # When optimizations started failing, and whether that failure raises an issue of its own
+        self._failing_since: float | None = None
+        self._failure_reported = False
+        self._failure_issue_raised = False
+        # Elements whose inputs changed since an optimization last applied them to the network
+        self._stale_elements: set[str] = set()
+        # New degraded input issues wait until one hold has passed since setup, on the
+        # monotonic clock, so sources that have not reported yet after a restart
+        # are not reported while their integrations start
+        hold_seconds = float(advanced_data.get(CONF_INPUT_HOLD_SECONDS, DEFAULT_INPUT_HOLD_SECONDS))
+        self._repair_grace_ends = time.monotonic() + hold_seconds
+        self._repair_grace_timer: CALLBACK_TYPE | None = None
 
         # No update_interval - we're event-driven from input entities
         # No request_refresh_debouncer - we handle debouncing ourselves
@@ -312,67 +440,59 @@ class HaeoDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
         # State change subscriptions - set up in async_initialize()
         self._state_change_unsubs: list[Callable[[], None]] = []
 
+    @property
+    def network(self) -> Network:
+        """Return the network that async_initialize built.
+
+        Raises:
+            RuntimeError: Before async_initialize has built it.
+
+        """
+        if self._network is None:
+            msg = "The network is built by async_initialize"
+            raise RuntimeError(msg)
+        return self._network
+
     async def async_initialize(self) -> None:
         """Initialize the network and set up subscriptions.
 
         Must be called after the coordinator is created but before any optimizations.
         This is called from async_setup_entry after all input entities are loaded.
         """
-        # Create network with loaded configurations
-        runtime_data = self._get_runtime_data()
-        if runtime_data is None:
-            msg = "Runtime data not available"
-            raise RuntimeError(msg)
-
-        periods_seconds = tiers_to_periods_seconds(self.config_entry.data)
-        loaded_configs = self._load_from_input_entities()
+        loaded_configs = self._load_from_input_stores()
 
         _LOGGER.debug("Initializing network with %d participants", len(loaded_configs))
 
-        self.network = await network_module.create_network(
-            self.config_entry,
-            periods_seconds=periods_seconds,
-            participants=loaded_configs,
+        network = self._build_network(loaded_configs)
+
+        # Build topology for frontend card
+        element_types = {name: str(config[CONF_ELEMENT_TYPE]) for name, config in loaded_configs.items()}
+        self.topology = serialize_topology(network, element_types=element_types)
+        evaluate_network_connectivity(self.hass, self.config_entry, participants=loaded_configs)
+
+        self._subscribe_to_input_stores()
+
+    def _build_network(self, loaded_configs: dict[str, ElementConfigData]) -> Network:
+        """Build the network over the current horizon's periods from the loaded element configs."""
+        self._network = build_network(
+            f"haeo_network_{self.config_entry.entry_id}",
+            loaded_configs,
+            self._runtime_data.horizon_manager.periods_seconds,
+            relax_infeasible=self._relax_infeasible,
         )
-        await network_module.evaluate_network_connectivity(
-            self.hass,
-            self.config_entry,
-            participants=loaded_configs,
-        )
+        self._element_updaters = build_element_updaters(self._network, loaded_configs)
+        return self._network
 
-        # Subscribe to input entity changes
-        self._subscribe_to_input_entities()
+    def _subscribe_to_input_stores(self) -> None:
+        """Subscribe to value changes from input stores.
 
-    def _get_config_entry(self) -> "HaeoConfigEntry":
-        """Get the typed config entry."""
-        return self.config_entry  # type: ignore[return-value]
-
-    def _get_runtime_data(self) -> "HaeoRuntimeData | None":
-        """Get runtime data from config entry, or None if not available."""
-        config_entry = self._get_config_entry()
-        return getattr(config_entry, "runtime_data", None)
-
-    def _subscribe_to_input_entities(self) -> None:
-        """Subscribe to state changes from input entities.
-
-        Sets up per-element callbacks so each input entity only updates
-        its specific element's TrackedParams when it changes.
+        Sets up per-store listeners so each store only updates its specific
+        element's TrackedParams when its value changes.
 
         Also subscribes to the auto-optimize switch to control horizon manager
         pause/resume and trigger optimization on re-enable.
         """
-        runtime_data = self._get_runtime_data()
-        if runtime_data is None:
-            return
-
-        # Subscribe to horizon manager changes (requires full re-optimization)
-        network = self.network
-
-        @callback
-        def _on_horizon_change() -> None:
-            self._handle_horizon_change(network)
-
-        runtime_data.horizon_manager.subscribe(_on_horizon_change)
+        runtime_data = self._runtime_data
 
         # Subscribe to auto-optimize switch state changes
         if runtime_data.auto_optimize_switch is not None:
@@ -383,78 +503,55 @@ class HaeoDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     self._handle_auto_optimize_switch_change,
                 )
             )
-            # Apply initial state from the switch (it may have been restored)
+            # Apply the switch's initial state, which may have been restored. This
+            # happens before subscribing to the horizon, so resuming it does not
+            # request the optimization that setup runs itself.
             self._apply_auto_optimize_state(is_enabled=runtime_data.auto_optimize_switch.is_on or False)
 
-        # Group input entities by element name
-        entities_by_element: dict[str, list[str]] = {}
-        for (element_name, _field_path), entity in runtime_data.input_entities.items():
-            if element_name not in entities_by_element:
-                entities_by_element[element_name] = []
-            entities_by_element[element_name].append(entity.entity_id)
+        # Horizon changes require a full re-optimization. The new period durations
+        # are applied to the network when that optimization runs.
+        runtime_data.horizon_manager.subscribe(self._handle_horizon_change)
 
-        # Subscribe each element's entities to update only that element
-        for element_name, entity_ids in entities_by_element.items():
-            self._state_change_unsubs.append(
-                async_track_state_change_event(
-                    self.hass,
-                    entity_ids,
-                    self._create_element_update_callback(element_name),
-                )
-            )
+        # Subscribe each store to update only its element when its value changes
+        for (element_name, _field_path), store in runtime_data.input_stores.items():
+            self._state_change_unsubs.append(store.add_listener(self._create_store_listener(element_name)))
 
-    def _create_element_update_callback(self, element_name: str) -> Callable[[Event[EventStateChangedData]], None]:
-        """Create a callback that updates a specific element when its inputs change."""
+    def _create_store_listener(self, element_name: str) -> Callable[[], None]:
+        """Create a listener that updates a specific element when its inputs change."""
 
         @callback
-        def element_update_callback(_event: Event[EventStateChangedData]) -> None:
-            """Handle state change for a specific element's inputs."""
+        def store_listener() -> None:
             self._handle_element_update(element_name)
 
-        return element_update_callback
+        return store_listener
 
     @callback
     def _handle_element_update(self, element_name: str) -> None:
-        """Handle an update to a specific element's input entities.
-
-        The network is guaranteed to exist because it's created in async_initialize()
-        before this handler is registered.
-        """
-        # Load the updated config for just this element
-        try:
-            element_config = self._load_element_config(element_name)
-        except ValueError:
-            _LOGGER.exception("Failed to load config for element %s due to invalid input entities", element_name)
-            return
-
-        # Defer network update until optimization time
-        self._pending_element_updates[element_name] = element_config
-
-        # Trigger optimization (with debouncing)
+        """Mark an element whose inputs changed, so the next optimization applies them, and request one."""
+        self._stale_elements.add(element_name)
         self.signal_optimization_stale()
 
     @callback
-    def _handle_horizon_change(self, network: Network) -> None:
-        """Handle horizon manager changes.
+    def _handle_horizon_change(self) -> None:
+        """Optimize for the new horizon without waiting out the debounce window.
 
-        Updates network periods with new durations from the horizon manager,
-        then triggers optimization. The period update propagates to all elements
-        and segments, invalidating dependent constraints and costs.
+        Until it does, every output plans from a period that has already ended.
+        Input stores subscribe to the horizon first, so their reload for the new
+        horizon usually requests an optimization through the debounce window
+        before this runs; this replaces that wait. The optimization still starts
+        on the next loop iteration, so every input reloaded in this pass is marked
+        stale before it reads them. It also covers a roll that no input reloads for.
         """
-        # Update network periods with new horizon durations
-        periods_seconds = tiers_to_periods_seconds(self.config_entry.data)
-        periods_hours = np.asarray(periods_seconds, dtype=float) / 3600
-        network.update_periods(periods_hours)
-
-        # Trigger optimization - _are_inputs_aligned will gate until all elements update
-        self.signal_optimization_stale()
+        if self.auto_optimize_enabled:
+            self._request_optimization(immediate=True)
 
     @callback
     def _handle_auto_optimize_switch_change(self, event: Event[EventStateChangedData]) -> None:
         """Handle auto-optimize switch state change.
 
-        On turn-on: resume horizon manager and trigger optimization.
-        On turn-off: pause horizon manager.
+        Turning it on resumes the horizon and requests an optimization that
+        catches up on changes made while it was off, unless resuming the horizon
+        already started one. Turning it off pauses the horizon.
         """
         new_state = event.data["new_state"]
         if new_state is None:
@@ -462,24 +559,21 @@ class HaeoDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         is_enabled = new_state.state == STATE_ON
         self._apply_auto_optimize_state(is_enabled=is_enabled)
-
-        # If turned on, trigger optimization to catch up on any changes while disabled
-        if is_enabled:
-            self.hass.async_create_task(self.async_run_optimization())
+        if is_enabled and not self._optimization_lock.locked():
+            self.signal_optimization_stale()
 
     def _apply_auto_optimize_state(self, *, is_enabled: bool) -> None:
-        """Apply auto-optimize state to the horizon manager.
+        """Pause or resume the horizon manager to match the auto-optimize setting.
 
-        Pauses/resumes the horizon manager based on the auto-optimize setting.
+        Pausing cancels a scheduled automatic optimization, but not one an optimize
+        action waits for.
         """
-        runtime_data = self._get_runtime_data()
-        if runtime_data is None:
-            return
-
         if is_enabled:
-            runtime_data.horizon_manager.resume()
+            self._runtime_data.horizon_manager.resume()
         else:
-            runtime_data.horizon_manager.pause()
+            if not self._result_waiters:
+                self._cancel_scheduled_optimization()
+            self._runtime_data.horizon_manager.pause()
 
     @property
     def auto_optimize_enabled(self) -> bool:
@@ -487,326 +581,595 @@ class HaeoDataUpdateCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         Reads from the auto-optimize switch entity stored in runtime_data.
         """
-        runtime_data = self._get_runtime_data()
-        if not runtime_data or not runtime_data.auto_optimize_switch:
+        switch = self._runtime_data.auto_optimize_switch
+        if switch is None:
             msg = "auto_optimize_switch not available"
             raise RuntimeError(msg)
-        return runtime_data.auto_optimize_switch.is_on or False
+        return switch.is_on or False
 
-    async def async_run_optimization(self) -> None:
-        """Manually trigger optimization, bypassing debouncing and auto-optimize check."""
-        if not self._are_inputs_aligned():
-            _LOGGER.debug("Inputs not aligned, skipping manual optimization")
-            return
+    async def async_run_optimization(self, *, immediate: bool = True) -> None:
+        """Return once the next optimization to start has finished, whatever the auto-optimize setting.
 
-        await self.async_refresh()
+        An optimization already scheduled is that next one. Otherwise this requests
+        one, which starts on the next loop iteration when immediate, or once the
+        debounce window has passed. While forecast inputs are still loading for a
+        new horizon, it waits for them to load.
+
+        Raises:
+            HomeAssistantError: When that optimization fails.
+
+        """
+        result: asyncio.Future[None] = self.hass.loop.create_future()
+        self._result_waiters.append(result)
+        try:
+            self._request_optimization(immediate=immediate)
+            await result
+        finally:
+            if result in self._result_waiters:
+                self._result_waiters.remove(result)
+
+    async def async_refresh(self) -> None:
+        """Optimize with the current inputs, after any optimization already running."""
+        await self._optimize()
+
+    async def async_request_refresh(self) -> None:
+        """Optimize when the debounce window allows, as an entity update requests."""
+        self._request_optimization()
+
+    async def _optimize(self) -> bool:
+        """Optimize with the current inputs once any optimization already running ends.
+
+        Returns False when the optimization is skipped because forecast inputs are
+        still loading for a new horizon; they request another once loaded. Requests
+        made while an optimization runs share one follow-up, since it reads every
+        input as it is when it starts.
+        """
+        self._rerun_wanted = True
+        self._waiting_optimizations += 1
+        try:
+            await self._optimization_lock.acquire()
+        finally:
+            self._waiting_optimizations -= 1
+        try:
+            # An optimization that started after this request has already read the inputs
+            if not self._rerun_wanted:
+                return True
+            if not self._are_inputs_aligned():
+                return False
+            self._rerun_wanted = False
+            self._skip_debounce = False
+            waiters, self._result_waiters = self._result_waiters, []
+            await super().async_refresh()
+        finally:
+            self._optimization_lock.release()
+        failure = self._optimization_failure()
+        for waiter in waiters:
+            if not waiter.done():
+                if failure is None:
+                    waiter.set_result(None)
+                else:
+                    waiter.set_exception(failure)
+        # Inputs that changed while it ran request another through the debounce window,
+        # unless an optimization waiting for this one reads them first
+        if self._rerun_wanted and not self._waiting_optimizations:
+            self.signal_optimization_stale()
+        return True
+
+    def _optimization_failure(self) -> HomeAssistantError | None:
+        """Return the error of the latest optimization, translated for the user, or None when it succeeded."""
+        if self.last_update_success:
+            return None
+        if isinstance(self.last_exception, HomeAssistantError):
+            return self.last_exception
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="optimization_failed",
+            translation_placeholders={"error": str(self.optimization_error)},
+        )
 
     @callback
     def signal_optimization_stale(self) -> None:
-        """Signal that optimization results are stale and a refresh may be needed.
+        """Request an optimization because inputs changed, when auto-optimize is on or an optimize action waits."""
+        if self.auto_optimize_enabled or self._result_waiters:
+            self._request_optimization()
 
-        Checks auto_optimize_enabled before proceeding. If disabled, does nothing.
-        Handles debouncing to prevent excessive refreshes.
+    @callback
+    def _request_optimization(self, *, immediate: bool = False) -> None:
+        """Optimize on the next loop iteration, or once the running optimization and debounce window have passed.
+
+        An immediate request skips the debounce window, for this request and every
+        other until an optimization starts reading the inputs, so a request that
+        waits for inputs to align or for the running optimization keeps skipping it.
         """
-        # Skip if auto-optimization is disabled
-        if not self.auto_optimize_enabled:
+        self._rerun_wanted = True
+        self._skip_debounce = self._skip_debounce or immediate
+        if self._skip_debounce:
+            self._cancel_debounce_timer()
+        # The running optimization requests the follow-up when it ends, and a scheduled one meets this request
+        if (
+            self._optimization_lock.locked()
+            or self._debounce_timer is not None
+            or self._pending_optimization is not None
+        ):
             return
-
-        # If optimization is in progress, just mark pending
-        if self._optimization_in_progress:
-            self._pending_refresh = True
-            return
-
-        current_time = time.time()
-
-        # Check if we're within the cooldown period
-        if self._last_optimization_time is not None:
-            time_since_last = current_time - self._last_optimization_time
-            if time_since_last < self._debounce_seconds:
-                # Within cooldown - mark pending and ensure timer is set
-                self._pending_refresh = True
-                if self._debounce_timer is None:
-                    remaining = self._debounce_seconds - time_since_last
-                    self._debounce_timer = async_call_later(self.hass, remaining, self._debounce_timer_callback)
+        if self._last_optimization_time is not None and not self._skip_debounce:
+            elapsed = time.monotonic() - self._last_optimization_time
+            if elapsed < self._debounce_seconds:
+                self._debounce_timer = async_call_later(
+                    self.hass, self._debounce_seconds - elapsed, self._debounce_timer_callback
+                )
                 return
-
-        # Not in cooldown - check if inputs are ready and optimize immediately
-        self._maybe_trigger_refresh()
+        self._schedule_optimization()
 
     @callback
     def _debounce_timer_callback(self, _now: datetime) -> None:
-        """Handle debounce timer expiration."""
+        """Optimize once the debounce window has passed."""
         self._debounce_timer = None
-
-        if self._pending_refresh:
-            self._pending_refresh = False
-            self._maybe_trigger_refresh()
+        self._schedule_optimization()
 
     @callback
-    def _maybe_trigger_refresh(self) -> None:
-        """Trigger a coordinator refresh if inputs are aligned."""
-        if not self._are_inputs_aligned():
-            _LOGGER.debug("Inputs not aligned, skipping optimization")
-            return
+    def _schedule_optimization(self) -> None:
+        """Start an optimization on the next event loop iteration, unless one is already scheduled.
 
-        # Use create_task to run the async refresh
-        self.hass.async_create_task(self.async_refresh())
+        Not starting it eagerly lets every input notified in this pass mark its
+        element stale before the optimization reads them.
+        """
+        if self._pending_optimization is None:
+            self._pending_optimization = self.hass.async_create_task(self._optimize_scheduled(), eager_start=False)
+
+    async def _optimize_scheduled(self) -> None:
+        """Run the scheduled optimization, unless an optimization has read the inputs since it was requested."""
+        self._pending_optimization = None
+        if self._rerun_wanted:
+            await self._optimize()
+
+    def _cancel_debounce_timer(self) -> None:
+        """Cancel the optimization waiting out the debounce window."""
+        if self._debounce_timer is not None:
+            self._debounce_timer()
+            self._debounce_timer = None
+
+    def _cancel_scheduled_optimization(self) -> None:
+        """Cancel the optimization waiting out the debounce window or for the next event loop iteration."""
+        self._skip_debounce = False
+        self._cancel_debounce_timer()
+        if self._pending_optimization is not None:
+            self._pending_optimization.cancel()
+            self._pending_optimization = None
 
     def _are_inputs_aligned(self) -> bool:
-        """Check if all forecast input entities have the same horizon start time.
+        """Return whether every forecast input is loaded for the horizon's current start.
 
         Scalar (non-forecast) inputs are alignment-neutral since they have no
-        time-series data to align. Only forecast-based inputs must match the
-        horizon manager's current start time.
-
-        Returns True if all forecast inputs are loaded and aligned to the same horizon.
-        Returns False if any forecast input is missing data or horizons don't match.
+        time-series data to align.
         """
-        runtime_data = self._get_runtime_data()
-        if runtime_data is None:
-            return False
+        expected_start = self._runtime_data.horizon_manager.get_forecast_timestamps()[0]
+        # A store that rejected its source's value, or could not load it, keeps its
+        # previous horizon; the update reports the problem instead of waiting on
+        # alignment that will not come.
+        return all(
+            store.horizon_start is not None and abs(store.horizon_start - expected_start) <= 1.0
+            for store in self._runtime_data.input_stores.values()
+            if store.time_series and store.available
+        )
 
-        # Get expected horizon from horizon manager
-        expected_horizon = runtime_data.horizon_manager.get_forecast_timestamps()
-        if not expected_horizon:
-            return False
-        expected_start = expected_horizon[0]
-
-        # Check forecast input entities have values and matching horizon
-        for entity in runtime_data.input_entities.values():
-            if not entity.uses_forecast:
-                continue
-            entity_horizon = entity.horizon_start
-            if entity_horizon is None:
-                return False
-            # Allow small floating point tolerance
-            if abs(entity_horizon - expected_start) > 1.0:
-                return False
-
-        return True
-
-    def _load_element_config(self, element_name: str) -> ElementConfigData:
-        """Load configuration for a single element via the core config loader.
-
-        Args:
-            element_name: Name of the element to load
-
-        Returns:
-            Loaded configuration
-
-        Raises:
-            ValueError: If element not found or data unavailable
-
-        """
-        if element_name not in self._participant_configs:
-            msg = f"Element '{element_name}' not found in participant configs"
-            raise ValueError(msg)
-
-        runtime_data = self._get_runtime_data()
-        if runtime_data is None:
-            msg = f"Runtime data not available when loading element '{element_name}'"
-            raise ValueError(msg)
-
-        forecast_times = runtime_data.horizon_manager.get_forecast_timestamps()
-        sm = HomeAssistantStateMachine(self.hass)
-        return _core_load_element_config(element_name, self._participant_configs[element_name], sm, forecast_times)
-
-    def _load_from_input_entities(self) -> dict[str, ElementConfigData]:
-        """Load element configurations via the core config loader.
-
-        Resolves raw participant configs against the HA state machine
-        to produce fully loaded ElementConfigData for each element.
-        """
-        runtime_data = self._get_runtime_data()
-        if runtime_data is None:
-            msg = "Runtime data not available"
-            raise UpdateFailed(msg)
-
-        forecast_times = runtime_data.horizon_manager.get_forecast_timestamps()
-        sm = HomeAssistantStateMachine(self.hass)
-        return load_element_configs(self._participant_configs, sm, forecast_times)
+    def _load_from_input_stores(self) -> dict[str, ElementConfigData]:
+        """Assemble every element's config from the resolved values of its input stores."""
+        forecast_times = self._runtime_data.horizon_manager.get_forecast_timestamps()
+        field_values: dict[str, dict[InputFieldPath, InputValue | None]] = {}
+        for (name, field_path), store in self._runtime_data.input_stores.items():
+            field_values.setdefault(name, {})[field_path] = store.value
+        return {
+            name: load_element_config_from_values(name, config, field_values.get(name, {}), forecast_times)
+            for name, config in self._participant_configs.items()
+        }
 
     def cleanup(self) -> None:
         """Clean up coordinator resources when unloading."""
         for unsub in self._state_change_unsubs:
             unsub()
         self._state_change_unsubs.clear()
+        self._cancel_scheduled_optimization()
+        if self._repair_grace_timer is not None:
+            self._repair_grace_timer()
+            self._repair_grace_timer = None
+        self._stale_elements.clear()
+        # Optimize actions still waiting get no optimization from this coordinator
+        for waiter in self._result_waiters:
+            if not waiter.done():
+                waiter.set_exception(
+                    HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="config_entry_not_loaded",
+                        translation_placeholders={
+                            "entry_id": self.config_entry.entry_id,
+                            "state": str(self.config_entry.state),
+                        },
+                    )
+                )
+        self._result_waiters.clear()
 
-        if self._debounce_timer is not None:
-            self._debounce_timer()
-            self._debounce_timer = None
+    async def _save_failure_diagnostics(
+        self, context: OptimizationContext, started_at: datetime, kind: str, failure: dict[str, object]
+    ) -> str | None:
+        """Save diagnostics of the optimization that just failed or was relaxed, and return the file's path.
 
-        self._pending_element_updates.clear()
-
-    def _apply_pending_element_updates(self) -> None:
-        """Apply all pending element updates to the network.
-
-        Called at optimization time to batch-apply updates that were deferred
-        during input entity state changes.
+        They hold the config and inputs the optimization used, so the failure can be
+        run again from the file a user attaches to a report. Returns None when the
+        diagnostics cannot be collected or written, so its issue waits for the next
+        optimization rather than the plan or its error being lost.
         """
-        for element_config in self._pending_element_updates.values():
-            network_module.update_element(self.network, element_config)
-        self._pending_element_updates.clear()
+        # Imported here because the diagnostics package imports the integration, which imports this module
+        from custom_components.haeo.diagnostics import diagnostics_from_context  # noqa: PLC0415
+
+        now = dt_util.now()
+        try:
+            result = await diagnostics_from_context(
+                self.hass, self.config_entry, context, started_at=started_at, completed_at=now, outputs=None
+            )
+            path = await async_save_diagnostics(self.hass, {**result.to_dict(), "failure": failure}, kind, now)
+        except Exception:
+            # Any failure here must not replace the report of the plan it describes
+            _LOGGER.exception(
+                "Could not save the %s plan's diagnostics, so its repair issue waits for the next plan", kind
+            )
+            return None
+        return str(path)
+
+    @property
+    def optimization_status(self) -> str:
+        """Return whether the latest optimization succeeded, succeeded degraded, failed, or has not run yet.
+
+        A degraded optimization succeeded on at least one reading held past the hold.
+        """
+        if not self.last_update_success:
+            return OPTIMIZATION_STATUS_FAILED
+        if not self.data:
+            return OPTIMIZATION_STATUS_PENDING
+        return OPTIMIZATION_STATUS_DEGRADED if self.data.degraded_inputs else OPTIMIZATION_STATUS_SUCCESS
+
+    @property
+    def optimization_error(self) -> str | None:
+        """Return why the latest optimization failed, or None if it did not fail."""
+        error = self.last_exception
+        if self.last_update_success or error is None:
+            return None
+        message = str(error)
+        if isinstance(error, HomeAssistantError):
+            return message or type(error).__name__
+        # Other exceptions often need their type to make sense, such as a KeyError
+        return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+    @callback
+    def _async_refresh_finished(self) -> None:
+        """Report failed optimizations.
+
+        Home Assistant only notifies listeners when a refresh switches between
+        failing and succeeding, so a failure that follows another failure notifies
+        them here, keeping the reported error current. Once optimizations have kept
+        failing for a while, a repair issue is raised, and the next success
+        dismisses it.
+        """
+        super()._async_refresh_finished()
+        if self.last_update_success:
+            self._failing_since = None
+            self._failure_issue_raised = False
+            dismiss_optimization_failure_issue(self.hass, self.config_entry.entry_id)
+            return
+        now = time.time()
+        reported = isinstance(self.last_exception, ReportedUpdateFailed)
+        if self._failing_since is None:
+            self._failing_since = now
+            self._failure_reported = reported
+            return
+        self.async_update_listeners()
+        # Time spent failing for a cause with its own issue does not count toward the general one
+        if reported != self._failure_reported:
+            self._failing_since = now
+            self._failure_reported = reported
+            # A cause with its own issue replaces the general one, so the user sees one issue
+            self._failure_issue_raised = False
+            dismiss_optimization_failure_issue(self.hass, self.config_entry.entry_id)
+        if reported:
+            return
+        if not self._failure_issue_raised and now - self._failing_since >= FAILURE_SECONDS_BEFORE_REPAIR_ISSUE:
+            self._failure_issue_raised = True
+            create_optimization_persistent_failure_issue(
+                self.hass, self.config_entry.entry_id, str(self.optimization_error)
+            )
 
     async def _async_update_data(self) -> CoordinatorData:
-        """Update data from input entities and run optimization."""
-        # Check if optimization is already in progress
-        # If so, skip this call - we'll use existing data or signal retry
-        if self._optimization_in_progress:
-            # Return existing data if available (may be None before first refresh)
-            # The base class sets self.data to None initially (via type: ignore)
-            # so we need to get it as Any first to check for None
-            existing_data: Any = self.data
-            if existing_data is not None:
-                return existing_data
-            # First run with concurrent call - raise to signal retry later
-            msg = "Concurrent optimization during first refresh"
-            raise UpdateFailed(msg)
-
+        """Optimize with the inputs as they are now and build the outputs of the plan."""
         start_time = time.time()
         started_at = dt_util.utc_from_timestamp(start_time).astimezone()
+        # Mark the start at once, so the debounce window holds back requests while this runs
+        self._last_optimization_time = time.monotonic()
 
-        # Set flag to prevent concurrent optimization triggers from callbacks
-        # This is cleared in the finally block
-        self._optimization_in_progress = True
+        horizon_manager = self._runtime_data.horizon_manager
+        forecast_timestamps = horizon_manager.get_forecast_timestamps()
+        context = build_optimization_context(
+            hub_config=self.config_entry.data,
+            participant_configs=self._participant_configs,
+            input_stores=self._runtime_data.input_stores,
+            horizon_manager=horizon_manager,
+        )
+        degraded = self._check_inputs(context)
+        loaded_configs = self._load_from_input_stores()
 
+        _LOGGER.debug("Running optimization with %d participants", len(loaded_configs))
+
+        # Bring the network to the horizon the inputs were loaded for, and apply the
+        # inputs that changed, before the solve is handed to the executor, so the
+        # network is never mutated while it is being solved
+        network = self.network
+        if network.n_periods == len(horizon_manager.periods_seconds):
+            network.update_periods(periods_in_hours(horizon_manager.periods_seconds))
+            for element_name in self._stale_elements:
+                self._element_updaters[element_name](loaded_configs[element_name])
+        else:
+            # An entity horizon can change how many periods it has, and the network's
+            # variables are sized for the count it was built with
+            _LOGGER.debug("Rebuilding the network for %d periods", len(horizon_manager.periods_seconds))
+            network = self._build_network(loaded_configs)
+        self._stale_elements.clear()
+
+        cost = await self._solve(network, context, started_at, forecast_timestamps)
+
+        end_time = time.time()
+        self._last_optimization_time = time.monotonic()
+        _LOGGER.debug("Optimization completed successfully with cost: %s", cost)
+        await self._report_relaxations(network, context, started_at, forecast_timestamps)
+
+        return CoordinatorData(
+            context=context,
+            outputs=self._build_outputs(
+                network, context, loaded_configs, cost, end_time - start_time, forecast_timestamps
+            ),
+            started_at=started_at,
+            completed_at=dt_util.utc_from_timestamp(end_time).astimezone(),
+            degraded_inputs=degraded,
+        )
+
+    def _check_inputs(self, context: OptimizationContext) -> dict["InputStoreKey", DegradedInput]:
+        """Raise when an input cannot be read, keep the input repair issues current, and return the degraded inputs.
+
+        When any input is unavailable the optimization is skipped, matching the
+        behaviour during initial setup where the integration stays in the "not
+        ready" state until every store can supply data. Inputs that have no reading
+        get a repair issue naming their sensors; rejected values are reported
+        through their own error. Inputs planned on a reading held past the hold
+        get a warning issue naming the sensors and since when, once one hold has
+        passed since setup.
+        """
+        input_stores = self._runtime_data.input_stores
+        entry_id = self.config_entry.entry_id
+        unavailable, degraded = self._sync_input_issues(in_grace=time.monotonic() < self._repair_grace_ends)
+        raise_for_rejected_input(self.hass, entry_id, input_stores, UpdateFailed)
+        if unavailable:
+            key, entities = next(iter(unavailable.items()))
+            raise ReportedUpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key="input_unavailable",
+                translation_placeholders=unavailable_input_placeholders(self.hass, entry_id, key, entities),
+            )
+        sync_mixed_price_currencies_issue(self.hass, entry_id, price_currency_sources(context.source_states))
+        return degraded
+
+    def _sync_input_issues(
+        self, *, in_grace: bool
+    ) -> tuple[dict["InputStoreKey", tuple[str, ...]], dict["InputStoreKey", DegradedInput]]:
+        """Keep the input repair issues current, and return the unavailable and degraded inputs.
+
+        ``in_grace`` is whether one hold has not yet passed since setup. Inputs
+        that become degraded in it get no issue yet, and the issues are synced
+        again once it has passed.
+        """
+        input_stores = self._runtime_data.input_stores
+        unavailable = unavailable_input_sources(input_stores, lambda store: not store.available)
+        degraded = degraded_inputs(input_stores)
+        if in_grace and degraded and self._repair_grace_timer is None:
+            grace_left = self._repair_grace_ends - time.monotonic()
+            self._repair_grace_timer = async_call_later(self.hass, grace_left, self._end_repair_grace)
+        sync_input_issues(
+            self.hass,
+            self.config_entry.entry_id,
+            unavailable=unavailable,
+            degraded=degraded,
+            defer_new_degraded=in_grace,
+        )
+        return unavailable, degraded
+
+    @callback
+    def _end_repair_grace(self, _now: datetime) -> None:
+        """Raise the issues of the inputs still degraded once the grace after setup has passed."""
+        self._repair_grace_timer = None
+        self._sync_input_issues(in_grace=False)
+
+    async def _solve(
+        self,
+        network: Network,
+        context: OptimizationContext,
+        started_at: datetime,
+        forecast_timestamps: Sequence[float],
+    ) -> float:
+        """Solve the network in the executor, reporting a plan that cannot be found."""
+        entry_id = self.config_entry.entry_id
         try:
-            # Mark optimization start time immediately to prevent concurrent triggers
-            # This ensures debouncing works even if optimization takes a long time
-            self._last_optimization_time = start_time
-
-            # Get forecast timestamps from horizon manager
-            runtime_data = self._get_runtime_data()
-            if runtime_data is None:
-                msg = "Runtime data not available"
-                raise UpdateFailed(msg)
-
-            forecast_timestamps = runtime_data.horizon_manager.get_forecast_timestamps()
-
-            # Build optimization context capturing all inputs for reproducibility
-            context = _build_optimization_context(
-                hub_config=self.config_entry.data,
-                participant_configs=self._participant_configs,
-                input_entities=runtime_data.input_entities,
-                horizon_manager=runtime_data.horizon_manager,
+            return await self.hass.async_add_executor_job(network.optimize)
+        except InfeasibleError as error:
+            translation_key = "optimization_infeasible_unexplained"
+            placeholders: dict[str, str] = {}
+            if error.conflicts:
+                translation_key = "optimization_infeasible"
+                placeholders = {
+                    "elements": _element_names(error.conflicts, context.participants),
+                    "minutes": _minutes_into_plan(error.conflicts, forecast_timestamps),
+                }
+            if not optimization_infeasible_issue_raised(self.hass, entry_id) and (
+                diagnostics := await self._save_failure_diagnostics(
+                    context,
+                    started_at,
+                    "infeasible",
+                    {"conflicts": [str(row) for row in error.conflicts]},
+                )
+            ):
+                create_optimization_infeasible_issue(
+                    self.hass,
+                    entry_id,
+                    translation_key,
+                    {**placeholders, "planned_at": _plan_start(forecast_timestamps)},
+                    diagnostics,
+                )
+            # Without its diagnostics the issue is not raised, so the general one reports the failure
+            failure = (
+                ReportedUpdateFailed if optimization_infeasible_issue_raised(self.hass, entry_id) else UpdateFailed
             )
+            raise failure(
+                translation_domain=DOMAIN,
+                translation_key=translation_key,
+                translation_placeholders=placeholders,
+            ) from error
+        except SolverError as error:
+            raise UpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key="optimization_solver_failed",
+                translation_placeholders={"status": error.status},
+            ) from error
 
-            # Load element configurations from input entities
-            # All input entities are guaranteed to be fully loaded by the time we get here
-            loaded_configs = self._load_from_input_entities()
+    async def _report_relaxations(
+        self,
+        network: Network,
+        context: OptimizationContext,
+        started_at: datetime,
+        forecast_timestamps: Sequence[float],
+    ) -> None:
+        """Log a plan that relaxed constraints, and raise its repair issue unless one is already raised."""
+        if not network.relaxations:
+            return
+        _LOGGER.warning("The plan relaxed constraints it cannot meet: %s", listing(map(str, network.relaxations)))
+        entry_id = self.config_entry.entry_id
+        if optimization_relaxed_issue_raised(self.hass, entry_id):
+            return
+        diagnostics = await self._save_failure_diagnostics(
+            context,
+            started_at,
+            "relaxed",
+            {
+                "conflicts": [str(row) for row in network.conflicts],
+                "relaxations": [str(relaxation) for relaxation in network.relaxations],
+            },
+        )
+        if diagnostics is None:
+            return
+        relaxed_rows = [relaxation.row for relaxation in network.relaxations]
+        conflicts = network.conflicts or relaxed_rows
+        create_optimization_relaxed_issue(
+            self.hass,
+            entry_id,
+            {
+                "elements": _element_names(conflicts, context.participants),
+                "minutes": _minutes_into_plan(conflicts, forecast_timestamps),
+                "relaxed_elements": _element_names(relaxed_rows, context.participants),
+                "relaxed_periods": str(len({row.period for row in relaxed_rows if row.period is not None})),
+                "planned_at": _plan_start(forecast_timestamps),
+            },
+            diagnostics,
+        )
 
-            _LOGGER.debug("Running optimization with %d participants", len(loaded_configs))
-
-            # Network should have been created in async_initialize() or set manually in tests.
-            network = self.network
-
-            # Apply any pending element updates before optimization
-            self._apply_pending_element_updates()
-
-            # Perform the optimization
-            cost = await self.hass.async_add_executor_job(network.optimize)
-
-            end_time = time.time()
-            optimization_duration = end_time - start_time
-
-            # Record optimization time for debouncing
-            self._last_optimization_time = end_time
-
-            _LOGGER.debug("Optimization completed successfully with cost: %s", cost)
-            dismiss_optimization_failure_issue(self.hass, self.config_entry.entry_id)
-
-            network_output_data: dict[NetworkOutputName, OutputData] = {
-                OUTPUT_NAME_OPTIMIZATION_COST: OutputData(type=OutputType.COST, unit="$", values=(cost,)),
-                OUTPUT_NAME_OPTIMIZATION_STATUS: OutputData(
-                    type=OutputType.STATUS, unit=None, values=(OPTIMIZATION_STATUS_SUCCESS,)
-                ),
-                OUTPUT_NAME_OPTIMIZATION_DURATION: OutputData(
-                    type=OutputType.DURATION, unit=UnitOfTime.SECONDS, values=(optimization_duration,)
-                ),
-            }
-
-            # Load the network subentry name from translations
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "common", integrations=[DOMAIN]
-            )
-            network_subentry_name = translations[f"component.{DOMAIN}.common.network_subentry_name"]
-
-            currency_sym = detect_currency_symbol(
-                context.source_states,
-                fallback_currency=self.hass.config.currency,
-            )
-
-            outputs: dict[str, SubentryDevices] = {
-                # HAEO outputs use network subentry name as key, network element type as device
-                network_subentry_name: {
-                    ELEMENT_TYPE_NETWORK: {
-                        name: _build_coordinator_output(name, output, forecast_times=None, currency_sym=currency_sym)
-                        for name, output in network_output_data.items()
-                    }
+    def _build_outputs(
+        self,
+        network: Network,
+        context: OptimizationContext,
+        loaded_configs: Mapping[str, ElementConfigData],
+        cost: float,
+        duration: float,
+        forecast_timestamps: Sequence[float],
+    ) -> dict[str, SubentryDevices]:
+        """Build the outputs of a plan, keyed by element, device, and output name."""
+        currency_sym = detect_currency_symbol(context.source_states, fallback_currency=self.hass.config.currency)
+        network_output_data: dict[NetworkOutputName, OutputData] = {
+            OUTPUT_NAME_OPTIMIZATION_COST: OutputData(type=OutputType.COST, unit="$", values=(cost,)),
+            OUTPUT_NAME_OPTIMIZATION_DURATION: OutputData(
+                type=OutputType.DURATION, unit=UnitOfTime.SECONDS, values=(duration,), diagnostic=True
+            ),
+        }
+        outputs: dict[str, SubentryDevices] = {
+            # HAEO outputs use network subentry name as key, network element type as device
+            self._network_subentry_title: {
+                ELEMENT_TYPE_NETWORK: {
+                    name: build_coordinator_output(name, output, forecast_times=None, currency_sym=currency_sym)
+                    for name, output in network_output_data.items()
                 }
             }
+        }
 
-            # Build nested outputs structure from all network model elements
-            model_outputs: dict[str, Mapping[ModelOutputName, OutputData]] = {
-                element_name: element.outputs() for element_name, element in network.elements.items()
+        model_outputs: dict[str, Mapping[ModelOutputName, OutputData]] = {
+            element_name: element.outputs() for element_name, element in network.elements.items()
+        }
+        forecast_times = forecast_datetimes(forecast_timestamps)
+
+        # Each element's adapter turns model outputs into the outputs of its devices,
+        # of which an element may have several (e.g., battery regions)
+        for element_name, element_config in context.participants.items():
+            element_type = element_config[CONF_ELEMENT_TYPE]
+            try:
+                adapter_outputs: Mapping[ElementDeviceName, Mapping[ElementOutputName, OutputData]] = ELEMENT_TYPES[
+                    element_type
+                ].outputs(
+                    name=element_name,
+                    model_outputs=model_outputs,
+                    config=loaded_configs[element_name],
+                    periods=network.periods,
+                )
+            except KeyError:
+                _LOGGER.exception(
+                    "Failed to get outputs for config element %r (type=%r): missing model element. "
+                    "Available model elements: %s",
+                    element_name,
+                    element_type,
+                    list(model_outputs.keys()),
+                )
+                raise
+
+            subentry_devices: SubentryDevices = {
+                device_name: {
+                    output_name: build_coordinator_output(
+                        output_name, output_data, forecast_times=forecast_times, currency_sym=currency_sym
+                    )
+                    for output_name, output_data in device_outputs.items()
+                }
+                for device_name, device_outputs in adapter_outputs.items()
+                if device_outputs
             }
+            if subentry_devices:
+                outputs[element_name] = subentry_devices
+        return outputs
 
-            # Process each config element using its outputs function to transform model outputs into device outputs
-            for element_name, element_config in context.participants.items():
-                element_type = element_config[CONF_ELEMENT_TYPE]
-                outputs_fn = ELEMENT_TYPES[element_type].outputs
 
-                # outputs function returns {device_name: {output_name: OutputData}}
-                # May return multiple devices per config element (e.g., battery regions)
-                try:
-                    adapter_outputs: Mapping[ElementDeviceName, Mapping[ElementOutputName, OutputData]] = outputs_fn(
-                        name=element_name,
-                        model_outputs=model_outputs,
-                        config=loaded_configs[element_name],
-                        periods=network.periods,
-                    )
-                except KeyError:
-                    _LOGGER.exception(
-                        "Failed to get outputs for config element %r (type=%r): missing model element. "
-                        "Available model elements: %s",
-                        element_name,
-                        element_type,
-                        list(model_outputs.keys()),
-                    )
-                    raise
+def _participant_name(model_element: str, participants: Collection[str]) -> str:
+    """Return the configured element a model element belongs to, such as ``Grid`` for ``Grid:import``."""
+    owners = [name for name in participants if model_element == name or model_element.startswith(f"{name}:")]
+    return max(owners, key=len, default=model_element)
 
-                # Process each device's outputs, grouping under the subentry (element_name)
-                subentry_devices: SubentryDevices = {}
-                for device_name, device_outputs in adapter_outputs.items():
-                    processed_outputs: dict[ElementOutputName, CoordinatorOutput] = {
-                        output_name: _build_coordinator_output(
-                            output_name,
-                            output_data,
-                            forecast_times=forecast_timestamps,
-                            currency_sym=currency_sym,
-                        )
-                        for output_name, output_data in device_outputs.items()
-                    }
 
-                    if processed_outputs:
-                        subentry_devices[device_name] = processed_outputs
+def _plan_start(forecast_timestamps: Sequence[float]) -> str:
+    """Return the local time the plan starts, which places a repair issue read later."""
+    return f"{dt_util.as_local(dt_util.utc_from_timestamp(forecast_timestamps[0])):%Y-%m-%d %H:%M}"
 
-                if subentry_devices:
-                    outputs[element_name] = subentry_devices
 
-            completed_at = dt_util.utc_from_timestamp(end_time).astimezone()
+def _element_names(rows: Sequence[RowLabel], participants: Collection[str]) -> str:
+    """Return the configured elements some constraint rows belong to, in the order they first appear."""
+    return ", ".join(dict.fromkeys(_participant_name(row.element, participants) for row in rows))
 
-            return CoordinatorData(
-                context=context,
-                outputs=outputs,
-                started_at=started_at,
-                completed_at=completed_at,
-            )
-        finally:
-            # Always clear the in-progress flag
-            self._optimization_in_progress = False
-            # Clear pending flag - the next state change will trigger a new optimization
-            self._pending_refresh = False
+
+def _minutes_into_plan(rows: Sequence[RowLabel], forecast_timestamps: Sequence[float]) -> str:
+    """Return the whole minutes from the start of the plan to the first period any of the rows applies in.
+
+    A person can find that point in the plan without reading timestamps.
+    """
+    periods = [row.period for row in rows if row.period is not None]
+    first = forecast_timestamps[min(periods)] if periods else forecast_timestamps[0]
+    return str(round((first - forecast_timestamps[0]) / 60))
 
 
 __all__ = [
@@ -816,6 +1179,7 @@ __all__ = [
     "ForecastPoint",
     "HaeoDataUpdateCoordinator",
     "OptimizationContext",
-    "_build_coordinator_output",
-    "_build_optimization_context",
+    "build_coordinator_output",
+    "build_optimization_context",
+    "forecast_datetimes",
 ]

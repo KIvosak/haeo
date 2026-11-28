@@ -1,10 +1,13 @@
 site_name: HAEO Documentation
 site_description: Home Assistant Energy Optimizer - Real-time energy management using linear programming
 site_author: Trent Houliston
-site_url: https://hass-energy.github.io/haeo/
+site_url: https://haeo.io/
 repo_url: https://github.com/hass-energy/haeo
 repo_name: hass-energy/haeo
 edit_uri: edit/main/docs/
+
+# Fail the build on any broken link or anchor
+strict: true
 
 copyright: Copyright &copy; 2025 Trent Houliston
 
@@ -144,28 +147,38 @@ nav:
   - Walkthroughs:
       - walkthroughs/index.md
       - Sigenergy System: walkthroughs/sigenergy-system.md
+      - Adding an EV: walkthroughs/adding-an-ev.md
       - Power Policies: walkthroughs/power-policies.md
+      - Buffers: walkthroughs/buffers.md
+      - Historic Diagnostics: walkthroughs/historic-diagnostics.md
 
   - User Guide:
       - user-guide/index.md
       - Installation: user-guide/installation.md
       - Configuration: user-guide/configuration.md
       - Forecasts & Sensors: user-guide/forecasts-and-sensors.md
+      - Where Values Are Measured: user-guide/measurement-points.md
+      - Lovelace Forecast Card: user-guide/lovelace-card.md
       - Historical Load Forecast: user-guide/historical-load-forecast.md
       - HAEO vs Alternatives: user-guide/alternatives.md
       - Elements:
           - user-guide/elements/index.md
           - Battery: user-guide/elements/battery.md
           - Battery Section: user-guide/elements/battery_section.md
+          - Deferrable Load: user-guide/elements/deferrable_load.md
+          - EV: user-guide/elements/ev.md
           - Grid: user-guide/elements/grid.md
           - Inverter: user-guide/elements/inverter.md
           - Load: user-guide/elements/load.md
           - Solar: user-guide/elements/solar.md
+          - Buffer: user-guide/elements/buffer.md
+          - Junction: user-guide/elements/junction.md
           - Node: user-guide/elements/node.md
-          - Connections: user-guide/elements/connections.md
+          - Connections: user-guide/elements/connection.md
       - Understanding Results: user-guide/optimization.md
       - Data Updates: user-guide/data-updates.md
-      - Automation Examples: user-guide/automations.md
+      - Automating Your Hardware: user-guide/automations.md
+      - Actions: user-guide/actions.md
       - Troubleshooting: user-guide/troubleshooting.md
       - Removal: user-guide/removal.md
 
@@ -176,13 +189,15 @@ nav:
           - Elements:
               - modeling/model-layer/elements/index.md
               - Battery: modeling/model-layer/elements/battery.md
+              - Buffer: modeling/model-layer/elements/buffer.md
+              - Deferrable load: modeling/model-layer/elements/deferrable_load.md
               - Node: modeling/model-layer/elements/node.md
+              - Policy pricing: modeling/model-layer/elements/policy_pricing.md
           - Connections:
               - modeling/model-layer/connections/index.md
               - Connection: modeling/model-layer/connections/connection.md
           - Segments:
               - modeling/model-layer/segments/index.md
-              - SOC pricing segment: modeling/model-layer/segments/soc-pricing.md
               - Efficiency segment: modeling/model-layer/segments/efficiency.md
               - Power limit segment: modeling/model-layer/segments/power-limit.md
               - Pricing segment: modeling/model-layer/segments/pricing.md
@@ -191,10 +206,14 @@ nav:
           - modeling/device-layer/index.md
           - Battery: modeling/device-layer/battery.md
           - Battery Section: modeling/device-layer/battery_section.md
+          - Deferrable Load: modeling/device-layer/deferrable_load.md
+          - EV: modeling/device-layer/ev.md
           - Grid: modeling/device-layer/grid.md
           - Inverter: modeling/device-layer/inverter.md
           - Solar: modeling/device-layer/solar.md
-          - Load: modeling/device-layer/loads.md
+          - Load: modeling/device-layer/load.md
+          - Buffer: modeling/device-layer/buffer.md
+          - Junction: modeling/device-layer/junction.md
           - Node: modeling/device-layer/node.md
           - Connection: modeling/device-layer/connection.md
       - Shadow Prices: modeling/shadow-prices.md
@@ -202,21 +221,25 @@ nav:
 
   - Developer Guide:
       - developer-guide/index.md
-      - Documentation Guidelines:
+      - Documentation guidelines:
           - developer-guide/documentation-guidelines.md
-          - Element User Guide Template: developer-guide/templates/element-user-guide-template.md
-          - Model Layer Template: developer-guide/templates/model-layer-template.md
-          - Device Layer Template: developer-guide/templates/device-layer-template.md
+          - Element user guide template: developer-guide/templates/element-user-guide-template.md
+          - Model layer template: developer-guide/templates/model-layer-template.md
+          - Device layer template: developer-guide/templates/device-layer-template.md
       - Architecture: developer-guide/architecture.md
-      - Adapter Layer: developer-guide/adapter-layer.md
-      - Horizon Manager: developer-guide/horizon-manager.md
-      - Input Entities: developer-guide/inputs.md
+      - Adapter layer: developer-guide/adapter-layer.md
+      - Policy compilation: developer-guide/policy-compilation.md
+      - VLAN optimization: developer-guide/vlan-optimization.md
+      - Horizon manager: developer-guide/horizon-manager.md
+      - Input entities: developer-guide/inputs.md
       - Setup: developer-guide/setup.md
-      - Typing Philosophy: developer-guide/typing.md
-      - Units & Stability: developer-guide/units.md
-      - Energy Models: developer-guide/energy-models.md
+      - Local simulation: developer-guide/local-sim.md
+      - Typing philosophy: developer-guide/typing.md
+      - Units and stability: developer-guide/units.md
+      - Energy models: developer-guide/energy-models.md
       - Coordinator: developer-guide/coordinator.md
-      - Data Loading: developer-guide/data-loading.md
-      - Config Flow: developer-guide/config-flow.md
+      - Data loading: developer-guide/data-loading.md
+      - Config flow: developer-guide/config-flow.md
+      - Config flow usability benchmark: developer-guide/config-flow-benchmark.md
       - Testing: developer-guide/testing.md
       - Contributing: developer-guide/contributing.md

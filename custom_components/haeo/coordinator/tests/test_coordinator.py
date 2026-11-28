@@ -1,272 +1,37 @@
 """Tests for the HAEO data update coordinator."""
 
-from collections.abc import Generator
-from datetime import UTC, datetime, timedelta
-import time
 from types import MappingProxyType
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from typing import Any  # noqa: TID251  # Mock-typed test doubles (MagicMock spec=) and monkeypatched callback stand-ins
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.config_entries import ConfigEntry, ConfigSubentry
-from homeassistant.const import STATE_OFF, STATE_ON, UnitOfEnergy
-from homeassistant.core import HomeAssistant, State
-from homeassistant.helpers.event import EventStateChangedData
+from homeassistant.config_entries import ConfigSubentry
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from homeassistant.util import dt as dt_util
 import numpy as np
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.haeo import HaeoRuntimeData
-from custom_components.haeo.const import (
-    CONF_INTEGRATION_TYPE,
-    DOMAIN,
-    ELEMENT_TYPE_NETWORK,
-    INTEGRATION_TYPE_HUB,
-    OUTPUT_NAME_OPTIMIZATION_COST,
-    OUTPUT_NAME_OPTIMIZATION_DURATION,
-    OUTPUT_NAME_OPTIMIZATION_STATUS,
-)
-from custom_components.haeo.coordinator import (
-    STATUS_OPTIONS,
-    CoordinatorData,
-    ForecastPoint,
-    HaeoDataUpdateCoordinator,
-    OptimizationContext,
-    _build_coordinator_output,
-    _build_optimization_context,
-    _localize_currency,
-    detect_currency_symbol,
-)
-from custom_components.haeo.core.adapters.elements.battery import BATTERY_DEVICE_BATTERY, BATTERY_POWER_CHARGE
-from custom_components.haeo.core.adapters.elements.connection import CONNECTION_DEVICE_CONNECTION, CONNECTION_POWER
-from custom_components.haeo.core.adapters.elements.grid import GRID_COST_NET, GRID_POWER_MAX_IMPORT_PRICE
-from custom_components.haeo.core.adapters.elements.solar import SOLAR_POWER
-from custom_components.haeo.core.adapters.registry import ELEMENT_TYPES
-from custom_components.haeo.core.const import (
-    CONF_DEBOUNCE_SECONDS,
-    CONF_ELEMENT_TYPE,
-    CONF_NAME,
-    CONF_TIER_1_COUNT,
-    CONF_TIER_1_DURATION,
-    CONF_TIER_2_COUNT,
-    CONF_TIER_2_DURATION,
-    CONF_TIER_3_COUNT,
-    CONF_TIER_3_DURATION,
-    CONF_TIER_4_COUNT,
-    CONF_TIER_4_DURATION,
-    DEFAULT_DEBOUNCE_SECONDS,
-    DEFAULT_TIER_2_DURATION,
-    DEFAULT_TIER_3_DURATION,
-    DEFAULT_TIER_4_DURATION,
-)
-from custom_components.haeo.core.model import Network, OutputData, OutputType
-from custom_components.haeo.core.model.elements import MODEL_ELEMENT_TYPE_NODE
-from custom_components.haeo.core.schema import as_connection_target, as_constant_value, as_entity_value
+from custom_components.haeo.coordinator import HaeoDataUpdateCoordinator
+from custom_components.haeo.coordinator.tests.helpers import network_double
+from custom_components.haeo.core.adapters.network_builder import build_network
+from custom_components.haeo.core.const import CONF_ELEMENT_TYPE, CONF_NAME
+from custom_components.haeo.core.model import Network
 from custom_components.haeo.core.schema.elements import ElementType
 from custom_components.haeo.core.schema.elements.battery import (
     CONF_CAPACITY,
-    CONF_EFFICIENCY_SOURCE_TARGET,
-    CONF_EFFICIENCY_TARGET_SOURCE,
-    CONF_INITIAL_CHARGE_PERCENTAGE,
-    CONF_MAX_CHARGE_PERCENTAGE,
-    CONF_MAX_POWER_SOURCE_TARGET,
     CONF_MAX_POWER_TARGET_SOURCE,
-    CONF_MIN_CHARGE_PERCENTAGE,
     CONF_SALVAGE_VALUE,
-    SECTION_LIMITS,
-    SECTION_PARTITIONING,
     SECTION_STORAGE,
 )
-from custom_components.haeo.core.schema.elements.connection import CONF_SOURCE, CONF_TARGET, SECTION_ENDPOINTS
-from custom_components.haeo.core.schema.elements.grid import (
-    CONF_MAX_POWER_SOURCE_TARGET as CONF_GRID_MAX_POWER_SOURCE_TARGET,
-)
-from custom_components.haeo.core.schema.elements.grid import (
-    CONF_MAX_POWER_TARGET_SOURCE as CONF_GRID_MAX_POWER_TARGET_SOURCE,
-)
-from custom_components.haeo.core.schema.elements.grid import CONF_PRICE_SOURCE_TARGET, CONF_PRICE_TARGET_SOURCE
-from custom_components.haeo.core.schema.sections import (
-    CONF_CONNECTION,
-    SECTION_EFFICIENCY,
-    SECTION_POWER_LIMITS,
-    SECTION_PRICING,
-)
-from custom_components.haeo.core.schema.sections import CONF_CONNECTION as CONF_CONNECTION_GRID
-from custom_components.haeo.flows import HUB_SECTION_ADVANCED, HUB_SECTION_COMMON, HUB_SECTION_TIERS
+from custom_components.haeo.core.schema.sections import SECTION_POWER_LIMITS, SECTION_PRICING
+from custom_components.haeo.elements import get_element_configs
+from custom_components.haeo.input_stores import build_input_stores
+
+from .helpers import mock_horizon
 
 
-@pytest.fixture
-def mock_hub_entry(hass: HomeAssistant) -> MockConfigEntry:
-    """Create a mock hub config entry."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={
-            CONF_INTEGRATION_TYPE: INTEGRATION_TYPE_HUB,
-            HUB_SECTION_COMMON: {CONF_NAME: "Power Network"},
-            HUB_SECTION_TIERS: {
-                CONF_TIER_1_COUNT: 2,  # 2 intervals of 30 min = 1 hour horizon
-                CONF_TIER_1_DURATION: 30,
-                CONF_TIER_2_COUNT: 0,
-                CONF_TIER_2_DURATION: DEFAULT_TIER_2_DURATION,
-                CONF_TIER_3_COUNT: 0,
-                CONF_TIER_3_DURATION: DEFAULT_TIER_3_DURATION,
-                CONF_TIER_4_COUNT: 0,
-                CONF_TIER_4_DURATION: DEFAULT_TIER_4_DURATION,
-            },
-            HUB_SECTION_ADVANCED: {CONF_DEBOUNCE_SECONDS: DEFAULT_DEBOUNCE_SECONDS},
-        },
-        entry_id="hub_entry_id",
-    )
-    entry.add_to_hass(hass)
-    return entry
-
-
-@pytest.fixture
-def mock_battery_subentry(hass: HomeAssistant, mock_hub_entry: MockConfigEntry) -> ConfigSubentry:
-    """Create a mock battery subentry."""
-    # Set up required sensors
-    hass.states.async_set("sensor.battery_capacity", "10000", {"unit_of_measurement": UnitOfEnergy.WATT_HOUR})
-    hass.states.async_set("sensor.battery_soc", "50.0")
-
-    subentry = ConfigSubentry(
-        data=MappingProxyType(
-            {
-                CONF_ELEMENT_TYPE: ElementType.BATTERY,
-                CONF_NAME: "Test Battery",
-                CONF_CONNECTION: as_connection_target("DC Bus"),
-                SECTION_STORAGE: {
-                    CONF_CAPACITY: as_entity_value(["sensor.battery_capacity"]),
-                    CONF_INITIAL_CHARGE_PERCENTAGE: as_entity_value(["sensor.battery_soc"]),
-                },
-                SECTION_LIMITS: {
-                    CONF_MIN_CHARGE_PERCENTAGE: as_constant_value(20.0),
-                    CONF_MAX_CHARGE_PERCENTAGE: as_constant_value(80.0),
-                },
-                SECTION_POWER_LIMITS: {
-                    CONF_MAX_POWER_TARGET_SOURCE: as_constant_value(5.0),
-                    CONF_MAX_POWER_SOURCE_TARGET: as_constant_value(5.0),
-                },
-                SECTION_PRICING: {
-                    CONF_SALVAGE_VALUE: as_constant_value(0.0),
-                },
-                SECTION_EFFICIENCY: {
-                    CONF_EFFICIENCY_SOURCE_TARGET: as_constant_value(95.0),
-                    CONF_EFFICIENCY_TARGET_SOURCE: as_constant_value(95.0),
-                },
-                SECTION_PARTITIONING: {},
-            }
-        ),
-        subentry_type=ElementType.BATTERY,
-        title="Test Battery",
-        unique_id=None,
-    )
-    hass.config_entries.async_add_subentry(mock_hub_entry, subentry)
-    return subentry
-
-
-@pytest.fixture
-def mock_grid_subentry(hass: HomeAssistant, mock_hub_entry: MockConfigEntry) -> ConfigSubentry:
-    """Create a mock grid subentry."""
-    subentry = ConfigSubentry(
-        data=MappingProxyType(
-            {
-                CONF_ELEMENT_TYPE: ElementType.GRID,
-                CONF_NAME: "Test Grid",
-                CONF_CONNECTION_GRID: as_connection_target("AC Bus"),
-                SECTION_PRICING: {
-                    CONF_PRICE_SOURCE_TARGET: as_entity_value(["sensor.import_price"]),
-                    CONF_PRICE_TARGET_SOURCE: as_entity_value(["sensor.export_price"]),
-                },
-                SECTION_POWER_LIMITS: {
-                    CONF_GRID_MAX_POWER_SOURCE_TARGET: as_constant_value(10000),
-                    CONF_GRID_MAX_POWER_TARGET_SOURCE: as_constant_value(5000),
-                },
-            }
-        ),
-        subentry_type=ElementType.GRID,
-        title="Test Grid",
-        unique_id=None,
-    )
-    hass.config_entries.async_add_subentry(mock_hub_entry, subentry)
-    return subentry
-
-
-@pytest.fixture
-def mock_connection_subentry(hass: HomeAssistant, mock_hub_entry: MockConfigEntry) -> ConfigSubentry:
-    """Create a mock connection subentry."""
-    subentry = ConfigSubentry(
-        data=MappingProxyType(
-            {
-                CONF_ELEMENT_TYPE: ElementType.CONNECTION,
-                CONF_NAME: "Battery to Grid",
-                SECTION_ENDPOINTS: {
-                    CONF_SOURCE: "Test Battery",
-                    CONF_TARGET: "Test Grid",
-                },
-                SECTION_POWER_LIMITS: {},
-                SECTION_PRICING: {},
-                SECTION_EFFICIENCY: {},
-            }
-        ),
-        subentry_type=ElementType.CONNECTION,
-        title="Battery to Grid",
-        unique_id=None,
-    )
-    hass.config_entries.async_add_subentry(mock_hub_entry, subentry)
-    return subentry
-
-
-@pytest.fixture(autouse=True)
-def patch_state_change_listener() -> Generator[MagicMock]:
-    """Patch state change listener registration for tests."""
-    with patch(
-        "custom_components.haeo.coordinator.coordinator.async_track_state_change_event", return_value=lambda: None
-    ) as mock_track:
-        yield mock_track
-
-
-def _get_mock_horizon(runtime_data: HaeoRuntimeData) -> MagicMock:
-    """Get the mock horizon manager from runtime data.
-
-    The horizon_manager in test fixtures is a MagicMock, but typed as HorizonManager.
-    This helper provides proper typing for accessing mock methods.
-    """
-    return runtime_data.horizon_manager  # type: ignore[return-value]
-
-
-@pytest.fixture
-def mock_runtime_data(hass: HomeAssistant, mock_hub_entry: MockConfigEntry) -> HaeoRuntimeData:
-    """Create mock runtime data with horizon manager and input entities.
-
-    The horizon_manager is a MagicMock - use _get_mock_horizon() to access mock methods.
-    """
-    from custom_components.haeo.entities.auto_optimize_switch import AutoOptimizeSwitch  # noqa: PLC0415
-    from custom_components.haeo.horizon import HorizonManager  # noqa: PLC0415
-
-    # Create mock horizon manager (typed as HorizonManager but is MagicMock at runtime)
-    mock_horizon: Any = MagicMock(spec=HorizonManager)
-    mock_horizon.get_forecast_timestamps.return_value = (1000.0, 2000.0, 3000.0)
-    mock_horizon.subscribe.return_value = MagicMock()  # Unsubscribe function
-
-    # Create mock auto-optimize switch (default to on)
-    mock_auto_optimize_switch: Any = MagicMock(spec=AutoOptimizeSwitch)
-    mock_auto_optimize_switch.is_on = True
-    mock_auto_optimize_switch.entity_id = "switch.haeo_auto_optimize"
-
-    # Create runtime data
-    runtime_data = HaeoRuntimeData(
-        horizon_manager=mock_horizon,
-        auto_optimize_switch=mock_auto_optimize_switch,
-    )
-
-    # Store on config entry
-    mock_hub_entry.runtime_data = runtime_data
-
-    return runtime_data
-
-
-def test_coordinator_initialization_collects_participants(
+def test_load_element_config_reflects_store_values(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
     mock_battery_subentry: ConfigSubentry,
@@ -274,12 +39,32 @@ def test_coordinator_initialization_collects_participants(
     mock_runtime_data: HaeoRuntimeData,
     patch_state_change_listener: MagicMock,
 ) -> None:
-    """Coordinator builds participant map from subentries."""
+    """Element config is assembled from the resolved values of its input stores.
+
+    Input stores are the single source of truth. The coordinator reads each
+    store's current value, so a value edit applied through the store (the way
+    input entities mutate them) is reflected on the next load without rebuilding.
+    """
+    # Build the real stores backing this element's configured fields.
+    mock_runtime_data.input_stores = build_input_stores(hass, mock_hub_entry, mock_runtime_data.horizon_manager)
+
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
 
-    assert coordinator.hass is hass
-    assert coordinator.config_entry is mock_hub_entry
-    assert set(coordinator._participant_configs) == {"Test Battery", "Test Grid"}
+    # Every element loads, and the salvage value starts at 0.0 (from the store)
+    configs = coordinator._load_from_input_stores()
+    assert configs.keys() == {"Test Battery", "Test Grid"}
+    battery_config = configs["Test Battery"]
+    assert battery_config["element_type"] == ElementType.BATTERY
+    assert battery_config[SECTION_PRICING].get(CONF_SALVAGE_VALUE) == 0.0
+
+    # Simulate a value edit through the store (display units).
+    salvage_store = mock_runtime_data.input_stores[("Test Battery", (SECTION_PRICING, CONF_SALVAGE_VALUE))]
+    salvage_store.set_value(5.0)
+
+    # Load again — must see the updated store value
+    battery_config = coordinator._load_from_input_stores()["Test Battery"]
+    assert battery_config["element_type"] == ElementType.BATTERY
+    assert battery_config[SECTION_PRICING].get(CONF_SALVAGE_VALUE) == 5.0
 
 
 def test_update_interval_is_none_for_event_driven(
@@ -295,154 +80,7 @@ def test_update_interval_is_none_for_event_driven(
     assert coordinator.update_interval is None
 
 
-@pytest.mark.usefixtures("mock_connection_subentry")
-async def test_async_update_data_returns_outputs(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_battery_subentry: ConfigSubentry,
-    mock_grid_subentry: ConfigSubentry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Coordinator returns optimization results merged with element outputs."""
-    fake_element = MagicMock()
-    fake_element.outputs.return_value = {
-        BATTERY_POWER_CHARGE: OutputData(type=OutputType.POWER, unit="kW", values=(1.0, 2.0))
-    }
-
-    fake_network = MagicMock()
-    empty_element = MagicMock()
-    empty_element.outputs.return_value = {}
-
-    # Add connection element (config name is slugified to "battery_to_grid")
-    fake_fwd_connection = MagicMock()
-    fake_fwd_connection.outputs.return_value = {
-        CONNECTION_POWER: OutputData(type=OutputType.POWER, unit="kW", values=(0.5,), direction="+"),
-    }
-    fake_rev_connection = MagicMock()
-    fake_rev_connection.outputs.return_value = {
-        CONNECTION_POWER: OutputData(type=OutputType.POWER, unit="kW", values=(0.3,), direction="+"),
-    }
-
-    fake_network.elements = {
-        "Test Battery": fake_element,
-        "empty": empty_element,
-        "Battery to Grid:forward": fake_fwd_connection,
-        "Battery to Grid:reverse": fake_rev_connection,
-    }
-
-    # Mock battery adapter
-    mock_battery_adapter = MagicMock()
-    mock_battery_adapter.outputs.return_value = {
-        BATTERY_DEVICE_BATTERY: {BATTERY_POWER_CHARGE: OutputData(type=OutputType.POWER, unit="kW", values=(1.0, 2.0))}
-    }
-
-    generated_at = datetime(2024, 1, 1, 0, 15, tzinfo=UTC)
-    # Round to nearest 30-minute period (00:15 rounds to 00:00), then add two 30-minute intervals
-    base_timestamp = int(datetime(2024, 1, 1, 0, 0, tzinfo=UTC).timestamp())
-    expected_forecast_times = (base_timestamp, base_timestamp + 30 * 60, base_timestamp + 2 * 30 * 60)
-
-    # Configure mock horizon manager with forecast timestamps
-    _get_mock_horizon(mock_runtime_data).get_forecast_timestamps.return_value = expected_forecast_times
-
-    # Mock connection adapter to return proper outputs
-    mock_connection_adapter = MagicMock()
-    mock_connection_adapter.outputs.return_value = {
-        CONNECTION_DEVICE_CONNECTION: {
-            CONNECTION_POWER: OutputData(type=OutputType.POWER, unit="kW", values=(0.5,), direction="+"),
-        }
-    }
-
-    # Mock empty outputs for grid
-    mock_empty_outputs = MagicMock(return_value={})
-
-    # Create mock loaded configs (use subentry titles as keys)
-    mock_loaded_configs = {
-        "Test Battery": mock_battery_subentry.data,
-        "Test Grid": mock_grid_subentry.data,
-        "Battery to Grid": {
-            CONF_ELEMENT_TYPE: "connection",
-            CONF_NAME: "Battery to Grid",
-            SECTION_ENDPOINTS: {
-                CONF_SOURCE: "Test Battery",
-                CONF_TARGET: "Test Grid",
-            },
-            SECTION_POWER_LIMITS: {},
-            SECTION_PRICING: {},
-            SECTION_EFFICIENCY: {},
-        },
-    }
-
-    # Mock translations to return the expected network subentry name
-    mock_translations = AsyncMock(return_value={"component.haeo.common.network_subentry_name": "System"})
-
-    # Patch coordinator to use mocked _load_from_input_entities
-    with (
-        patch("custom_components.haeo.coordinator.coordinator.network_module.create_network", new_callable=AsyncMock),
-        patch.object(hass, "async_add_executor_job", new_callable=AsyncMock) as mock_executor,
-        patch("custom_components.haeo.coordinator.coordinator.dismiss_optimization_failure_issue") as mock_dismiss,
-        patch("custom_components.haeo.coordinator.coordinator.dt_util.utcnow", return_value=generated_at),
-        patch("custom_components.haeo.coordinator.coordinator.async_get_translations", mock_translations),
-        patch.dict(
-            ELEMENT_TYPES,
-            {
-                "battery": MagicMock(outputs=mock_battery_adapter.outputs),
-                "grid": MagicMock(outputs=mock_empty_outputs),
-                "connection": MagicMock(outputs=mock_connection_adapter.outputs),
-            },
-        ),
-    ):
-        mock_executor.return_value = 123.45
-        coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-        # Set network directly (it's created in async_initialize in production)
-        coordinator.network = fake_network
-
-        # Mock the _load_from_input_entities method
-        with patch.object(coordinator, "_load_from_input_entities", return_value=mock_loaded_configs):
-            result = await coordinator._async_update_data()
-
-    mock_executor.assert_awaited_once_with(fake_network.optimize)
-
-    # Verify result is a CoordinatorData dataclass
-    assert result.context is not None
-    assert result.started_at is not None
-    assert result.completed_at is not None
-    assert result.completed_at >= result.started_at
-    assert isinstance(result.outputs, dict)
-
-    network_outputs = result.outputs["System"][ELEMENT_TYPE_NETWORK]
-    cost_output = network_outputs[OUTPUT_NAME_OPTIMIZATION_COST]
-    assert cost_output.type == OutputType.COST
-    assert cost_output.unit == hass.config.currency
-    assert cost_output.state == 123.45
-    assert cost_output.forecast is None
-
-    status_output = network_outputs[OUTPUT_NAME_OPTIMIZATION_STATUS]
-    assert status_output.type == OutputType.STATUS
-    assert status_output.unit is None
-    assert status_output.state == "success"
-    assert status_output.forecast is None
-
-    duration_output = network_outputs[OUTPUT_NAME_OPTIMIZATION_DURATION]
-    assert duration_output.type == OutputType.DURATION
-    assert duration_output.state is not None
-    assert duration_output.forecast is None
-
-    battery_outputs = result.outputs["Test Battery"][BATTERY_DEVICE_BATTERY]
-    battery_output = battery_outputs[BATTERY_POWER_CHARGE]
-    assert battery_output.type == OutputType.POWER
-    assert battery_output.unit == "kW"
-    assert battery_output.state == 1.0
-    # Forecast should be list of ForecastPoint with datetime objects in local timezone
-    local_tz = dt_util.get_default_time_zone()
-    assert battery_output.forecast == [
-        ForecastPoint(time=datetime.fromtimestamp(expected_forecast_times[0], tz=local_tz), value=1.0),
-        ForecastPoint(time=datetime.fromtimestamp(expected_forecast_times[1], tz=local_tz), value=2.0),
-    ]
-
-    mock_dismiss.assert_called_once_with(hass, mock_hub_entry.entry_id)
-
-
-async def test_async_initialize_with_empty_input_entities(
+async def test_async_initialize_with_empty_input_stores(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
     mock_battery_subentry: ConfigSubentry,
@@ -452,14 +90,14 @@ async def test_async_initialize_with_empty_input_entities(
     """Initialization surfaces network creation failures when inputs are empty."""
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
 
-    # Mock _load_from_input_entities to return minimal data
+    # Mock _load_from_input_stores to return minimal data
     with (
         patch.object(
             coordinator,
-            "_load_from_input_entities",
+            "_load_from_input_stores",
             return_value={},
         ),
-        patch("custom_components.haeo.coordinator.coordinator.network_module.create_network") as mock_load,
+        patch("custom_components.haeo.coordinator.coordinator.build_network") as mock_load,
     ):
         mock_load.side_effect = UpdateFailed("Missing required data")
         with pytest.raises(UpdateFailed, match="Missing required data"):
@@ -485,10 +123,10 @@ async def test_async_update_data_propagates_errors(
 ) -> None:
     """Coordinator surfaces optimization errors to callers."""
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator.network = MagicMock()
+    coordinator._network = network_double()
 
     with (
-        patch.object(coordinator, "_load_from_input_entities", return_value={}),
+        patch.object(coordinator, "_load_from_input_stores", return_value={}),
         patch.object(
             hass,
             "async_add_executor_job",
@@ -498,230 +136,6 @@ async def test_async_update_data_propagates_errors(
         pytest.raises(type(error), match=match),
     ):
         await coordinator._async_update_data()
-
-
-async def test_async_update_data_raises_on_missing_model_element(
-    hass: HomeAssistant,
-    mock_hub_entry: ConfigEntry,
-    mock_battery_subentry: ConfigSubentry,
-    mock_runtime_data: HaeoRuntimeData,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Coordinator should surface KeyError when adapter cannot find model element outputs."""
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    fake_network = Network(name="net", periods=np.array([1.0]))
-    # Network must have at least one element for HiGHS to optimize (empty networks are rejected)
-    fake_network.add({"element_type": MODEL_ELEMENT_TYPE_NODE, "name": "dummy_node"})
-
-    def broken_outputs(*_args: Any, **_kwargs: Any) -> dict[str, dict[str, OutputData]]:
-        msg = "missing model element"
-        raise KeyError(msg)
-
-    patched_entry = MagicMock(outputs=broken_outputs)
-
-    monkeypatch.setattr(
-        "custom_components.haeo.coordinator.coordinator.ELEMENT_TYPES",
-        {**ELEMENT_TYPES, "battery": patched_entry},
-    )
-    coordinator.network = fake_network
-
-    with (
-        patch.object(
-            coordinator,
-            "_load_from_input_entities",
-            return_value={"Test Battery": mock_battery_subentry.data},
-        ),
-        patch.object(hass, "async_add_executor_job", new_callable=AsyncMock, return_value=0.0),
-        patch(
-            "custom_components.haeo.coordinator.coordinator.async_get_translations",
-            AsyncMock(return_value={"component.haeo.common.network_subentry_name": "System"}),
-        ),
-        pytest.raises(KeyError),
-    ):
-        await coordinator._async_update_data()
-
-
-def test_build_coordinator_output_emits_forecast_entries() -> None:
-    """Forecast data is mapped onto ISO timestamps when lengths match."""
-
-    base_time = datetime(2024, 6, 1, tzinfo=UTC)
-    forecast_times = (int(base_time.timestamp()), int((base_time + timedelta(minutes=30)).timestamp()))
-    output = _build_coordinator_output(
-        SOLAR_POWER,
-        OutputData(type=OutputType.POWER, unit="kW", values=(1.2, 3.4)),
-        forecast_times=forecast_times,
-        currency_sym="$",
-    )
-
-    assert output.forecast is not None
-    assert [item["value"] for item in output.forecast] == [1.2, 3.4]
-
-
-def test_build_coordinator_output_handles_timestamp_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ValueError from datetime conversion should clear the forecast payload."""
-
-    class _ErrorDatetime:
-        @staticmethod
-        def fromtimestamp(*_args: Any, **_kwargs: Any) -> None:
-            raise ValueError
-
-    monkeypatch.setattr("custom_components.haeo.coordinator.coordinator.datetime", _ErrorDatetime)
-
-    output = _build_coordinator_output(
-        SOLAR_POWER,
-        OutputData(type=OutputType.POWER, unit="kW", values=(1.0, 2.0)),
-        forecast_times=(1, 2),
-        currency_sym="$",
-    )
-
-    assert output.forecast is None
-
-
-def test_build_coordinator_output_sets_status_options() -> None:
-    """Status outputs should carry enum options."""
-
-    output = _build_coordinator_output(
-        OUTPUT_NAME_OPTIMIZATION_STATUS,
-        OutputData(type=OutputType.STATUS, unit=None, values=("success",)),
-        forecast_times=None,
-        currency_sym="$",
-    )
-
-    assert output.options == STATUS_OPTIONS
-    assert output.state == "success"
-    assert output.forecast is None
-
-
-def test_build_coordinator_output_skips_forecast_for_single_value() -> None:
-    """Single-value outputs should not emit forecast entries."""
-
-    output = _build_coordinator_output(
-        SOLAR_POWER,
-        OutputData(type=OutputType.POWER, unit="kW", values=(5.0,)),
-        forecast_times=(1, 2),
-        currency_sym="$",
-    )
-
-    assert output.state == 5.0
-    assert output.forecast is None
-
-
-def test_build_coordinator_output_uses_last_value_when_state_last() -> None:
-    """Cumulative outputs with state_last=True should use the last value as state."""
-
-    output = _build_coordinator_output(
-        SOLAR_POWER,
-        OutputData(type=OutputType.POWER, unit="kW", values=(1.0, 2.0, 3.0), state_last=True),
-        forecast_times=(1, 2, 3),
-        currency_sym="$",
-    )
-
-    assert output.state == 3.0  # Last value, not first
-    assert output.forecast is not None
-
-
-def test_build_coordinator_output_handles_empty_values() -> None:
-    """Empty values should result in None state."""
-
-    output = _build_coordinator_output(
-        SOLAR_POWER,
-        OutputData(type=OutputType.POWER, unit="kW", values=()),
-        forecast_times=(1, 2),
-        currency_sym="$",
-    )
-
-    assert output.state is None
-    assert output.forecast is None
-
-
-def _make_source_state(unit: str) -> Mock:
-    """Create a mock source entity state with a unit_of_measurement attribute."""
-    return Mock(attributes={"unit_of_measurement": unit})
-
-
-def test_detect_currency_symbol_from_price_entity() -> None:
-    """Currency symbol should be extracted from price sensor units."""
-    assert detect_currency_symbol({"s1": _make_source_state("£/kWh")}) == "£"
-    assert detect_currency_symbol({"s1": _make_source_state("€/MWh")}) == "€"
-    assert detect_currency_symbol({"s1": _make_source_state("$/kWh")}) == "$"
-    assert detect_currency_symbol({"s1": _make_source_state("A$/kWh")}) == "A$"
-
-
-def test_detect_currency_symbol_ignores_non_price_entities() -> None:
-    """Non-price units should be skipped, falling back to $."""
-    assert (
-        detect_currency_symbol(
-            {
-                "s1": _make_source_state("kW"),
-                "s2": _make_source_state("kWh"),
-            }
-        )
-        == "$"
-    )
-
-
-def test_detect_currency_symbol_falls_back_to_dollar() -> None:
-    """When no price entities exist, fall back to $."""
-    assert detect_currency_symbol({}, fallback_currency=None) == "$"
-
-
-def test_detect_currency_symbol_falls_back_to_configured_currency() -> None:
-    """When no price entities exist, use the configured currency fallback."""
-    assert detect_currency_symbol({}, fallback_currency="AUD") == "AUD"
-
-
-def test_detect_currency_symbol_uses_first_price_entity() -> None:
-    """When multiple price entities exist, the first match is used."""
-    states = {
-        "s1": _make_source_state("kW"),
-        "s2": _make_source_state("£/kWh"),
-        "s3": _make_source_state("€/kWh"),
-    }
-    # The first price entity is s2, so the detected symbol should be £
-    assert detect_currency_symbol(states) == "£"
-
-
-def test_localize_currency_replaces_dollar_placeholder() -> None:
-    """The $ placeholder in units should be replaced with the detected currency symbol."""
-    assert _localize_currency("$/kWh", "£") == "£/kWh"
-    assert _localize_currency("$/kW", "€") == "€/kW"
-    assert _localize_currency("$", "A$") == "A$"
-    assert _localize_currency("$", "$") == "$"
-
-
-def test_localize_currency_passes_through_non_monetary_units() -> None:
-    """Units without $ should pass through unchanged."""
-    assert _localize_currency("kW", "£") == "kW"
-    assert _localize_currency("kWh", "€") == "kWh"
-    assert _localize_currency("%", "A$") == "%"
-
-
-def test_localize_currency_handles_none() -> None:
-    """None units should remain None."""
-    assert _localize_currency(None, "£") is None
-
-
-def test_build_coordinator_output_localizes_shadow_price_currency() -> None:
-    """Shadow price units should use the detected currency symbol instead of $."""
-    output = _build_coordinator_output(
-        GRID_POWER_MAX_IMPORT_PRICE,
-        OutputData(type=OutputType.SHADOW_PRICE, unit="$/kWh", values=(0.05,)),
-        forecast_times=None,
-        currency_sym="£",
-    )
-    assert output.unit == "£/kWh"
-
-
-def test_build_coordinator_output_localizes_cost_currency() -> None:
-    """Cost units should use the detected currency symbol instead of $."""
-    output = _build_coordinator_output(
-        GRID_COST_NET,
-        OutputData(type=OutputType.COST, unit="$", values=(42.0,)),
-        forecast_times=None,
-        currency_sym="€",
-    )
-    assert output.unit == "€"
 
 
 def test_coordinator_cleanup_invokes_listener(
@@ -736,20 +150,20 @@ def test_coordinator_cleanup_invokes_listener(
     unsubscribe = MagicMock()
     patch_state_change_listener.return_value = unsubscribe
 
-    # Add a mock input entity so subscription gets created
-    mock_input_entity = MagicMock()
-    mock_input_entity.entity_id = "number.haeo_test_battery_power"
-    mock_runtime_data.input_entities[("Test Battery", (SECTION_POWER_LIMITS, CONF_MAX_POWER_TARGET_SOURCE))] = (
-        mock_input_entity
-    )
+    # Add a mock input store so a store listener subscription gets created.
+    # Its add_listener returns the same unsubscribe mock as the switch listener
+    # so the total unsub count and call count line up.
+    mock_store = MagicMock()
+    mock_store.add_listener.return_value = unsubscribe
+    mock_runtime_data.input_stores[("Test Battery", (SECTION_POWER_LIMITS, CONF_MAX_POWER_TARGET_SOURCE))] = mock_store
 
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
 
     # Subscription now happens after first refresh, so simulate that
-    coordinator._subscribe_to_input_entities()
-    # Should have subscriptions for: input entity + auto-optimize switch
+    coordinator._subscribe_to_input_stores()
+    # Should have subscriptions for: store listener + auto-optimize switch
     num_subs = len(coordinator._state_change_unsubs)
-    assert num_subs >= 2  # At least input entity + auto-optimize switch
+    assert num_subs >= 2  # At least store listener + auto-optimize switch
 
     coordinator.cleanup()
 
@@ -759,919 +173,167 @@ def test_coordinator_cleanup_invokes_listener(
 
 
 @pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_element_state_change_defers_update_and_triggers_optimization(
+async def test_async_update_data_solves_with_current_horizon_periods(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
     mock_runtime_data: HaeoRuntimeData,
 ) -> None:
-    """Input entity state change events defer element update and trigger optimization."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    element_config = {"element_type": "battery", "name": "Test Battery"}
-
-    with (
-        patch.object(coordinator, "_load_element_config") as load_mock,
-        patch.object(coordinator, "signal_optimization_stale") as trigger_mock,
-    ):
-        load_mock.return_value = element_config
-        coordinator.network = MagicMock()
-
-        # Simulate an element update
-        coordinator._handle_element_update("Test Battery")
-
-    load_mock.assert_called_once_with("Test Battery")
-    trigger_mock.assert_called_once()
-    # Config is stored in pending updates dict, not applied immediately
-    assert coordinator._pending_element_updates == {"Test Battery": element_config}
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_horizon_change_triggers_optimization(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Horizon manager changes trigger optimization."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    coordinator.network = Mock()
-
-    with patch.object(coordinator, "signal_optimization_stale") as trigger_mock:
-        coordinator._handle_horizon_change(coordinator.network)
-
-    trigger_mock.assert_called_once()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_signal_optimization_stale_marks_pending_when_in_progress(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Trigger marks pending and exits if optimization already in progress."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator._optimization_in_progress = True
-    coordinator._pending_refresh = False
-
-    coordinator.signal_optimization_stale()
-
-    assert coordinator._pending_refresh is True
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_signal_optimization_stale_schedules_timer_in_cooldown(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Trigger schedules timer when within cooldown period."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator._last_optimization_time = time.time() - 0.5  # 0.5 seconds ago
-    coordinator._debounce_seconds = 5.0  # 5 second cooldown
-
-    with patch("custom_components.haeo.coordinator.coordinator.async_call_later") as mock_timer:
-        mock_timer.return_value = MagicMock()  # Return unsubscribe callback
-        coordinator.signal_optimization_stale()
-
-    assert coordinator._pending_refresh is True
-    mock_timer.assert_called_once()
-    # Timer should be set for approximately 4.5 seconds remaining
-    call_args = mock_timer.call_args
-    assert call_args[0][0] is hass
-    assert 4.0 < call_args[0][1] < 5.0
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_signal_optimization_stale_reuses_existing_timer(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Trigger reuses existing timer rather than scheduling new one."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator._last_optimization_time = time.time() - 0.5
-    coordinator._debounce_seconds = 5.0
-    existing_timer = MagicMock()
-    coordinator._debounce_timer = existing_timer
-
-    with patch("custom_components.haeo.coordinator.coordinator.async_call_later") as mock_timer:
-        coordinator.signal_optimization_stale()
-
-    # Should not schedule new timer since one exists
-    mock_timer.assert_not_called()
-    assert coordinator._debounce_timer is existing_timer
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_debounce_timer_callback_clears_timer(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Debounce timer callback clears timer reference."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator._debounce_timer = MagicMock()
-    coordinator._pending_refresh = False
-
-    coordinator._debounce_timer_callback(dt_util.utcnow())
-
-    assert coordinator._debounce_timer is None
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_debounce_timer_callback_triggers_refresh_if_pending(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Debounce timer callback triggers refresh when pending."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator._debounce_timer = MagicMock()
-    coordinator._pending_refresh = True
-
-    with patch.object(coordinator, "_maybe_trigger_refresh") as mock_trigger:
-        coordinator._debounce_timer_callback(dt_util.utcnow())
-
-    mock_trigger.assert_called_once()
-    assert coordinator._pending_refresh is False
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_maybe_trigger_refresh_skips_when_not_aligned(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Coordinator skips refresh when inputs are not aligned."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    with (
-        patch.object(coordinator, "_are_inputs_aligned", return_value=False),
-        patch.object(hass, "async_create_task") as mock_task,
-    ):
-        coordinator._maybe_trigger_refresh()
-
-    mock_task.assert_not_called()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_maybe_trigger_refresh_creates_task_when_aligned(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Coordinator creates refresh task when inputs are aligned."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Need to properly handle the coroutine created by async_refresh mock
-    with (
-        patch.object(coordinator, "_are_inputs_aligned", return_value=True),
-        patch.object(coordinator, "async_refresh", return_value=None),
-        patch.object(hass, "async_create_task") as mock_task,
-    ):
-        coordinator._maybe_trigger_refresh()
-
-        # Close the coroutine to prevent unawaited coroutine warning
-        if mock_task.call_args:
-            coro = mock_task.call_args[0][0]
-            if hasattr(coro, "close"):
-                coro.close()
-
-    mock_task.assert_called_once()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_are_inputs_aligned_returns_false_without_runtime_data(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """Input alignment check returns False when runtime data is missing."""
-    # Don't use mock_runtime_data fixture - no runtime data set
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    result = coordinator._are_inputs_aligned()
-
-    assert result is False
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_are_inputs_aligned_returns_false_without_horizon(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Input alignment check returns False when no forecast timestamps."""
-    _get_mock_horizon(mock_runtime_data).get_forecast_timestamps.return_value = ()
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    result = coordinator._are_inputs_aligned()
-
-    assert result is False
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_are_inputs_aligned_returns_false_with_none_horizon_start(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Input alignment check returns False when entity has None horizon_start."""
-    _get_mock_horizon(mock_runtime_data).get_forecast_timestamps.return_value = (1000.0, 2000.0)
-
-    # Add mock input entity with None horizon_start
-    mock_entity = MagicMock()
-    mock_entity.horizon_start = None
-    mock_runtime_data.input_entities[("Test Battery", (SECTION_STORAGE, CONF_CAPACITY))] = mock_entity
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    result = coordinator._are_inputs_aligned()
-
-    assert result is False
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_are_inputs_aligned_returns_false_with_misaligned_horizon(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Input alignment check returns False when horizons differ by more than tolerance."""
-    expected_start = 1000.0
-    _get_mock_horizon(mock_runtime_data).get_forecast_timestamps.return_value = (expected_start, 2000.0)
-
-    # Add mock input entity with misaligned horizon (more than 1.0 seconds off)
-    mock_entity = MagicMock()
-    mock_entity.horizon_start = expected_start + 5.0  # 5 seconds off > 1.0 tolerance
-    mock_runtime_data.input_entities[("Test Battery", (SECTION_STORAGE, CONF_CAPACITY))] = mock_entity
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    result = coordinator._are_inputs_aligned()
-
-    assert result is False
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_are_inputs_aligned_returns_true_when_aligned(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Input alignment check returns True when all horizons match."""
-    expected_start = 1000.0
-    _get_mock_horizon(mock_runtime_data).get_forecast_timestamps.return_value = (expected_start, 2000.0)
-
-    # Add mock input entity with aligned horizon (within tolerance)
-    mock_entity = MagicMock()
-    mock_entity.horizon_start = expected_start + 0.5  # Within 1.0 tolerance
-    mock_runtime_data.input_entities[("Test Battery", (SECTION_STORAGE, CONF_CAPACITY))] = mock_entity
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    result = coordinator._are_inputs_aligned()
-
-    assert result is True
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_are_inputs_aligned_ignores_scalar_inputs(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Scalar (non-forecast) input entities should not block alignment.
-
-    Real-world bug: battery initial_charge_percentage and salvage_value are
-    scalar inputs (time_series=False) whose horizon_start is always None.
-    The alignment check was treating None as "not aligned", permanently
-    blocking all subsequent optimizations after startup.
+    """The network is solved with the period durations of the horizon its inputs were loaded for.
+
+    At a horizon boundary the input stores reload first and request the
+    optimization, which no horizon-change callback precedes. The periods
+    therefore have to be applied as part of the optimization itself, on the
+    event loop, before the solve is handed to the executor.
     """
-    expected_start = 1000.0
-    _get_mock_horizon(mock_runtime_data).get_forecast_timestamps.return_value = (expected_start, 2000.0)
-
-    # Forecast entity: aligned, has horizon_start
-    forecast_entity = MagicMock()
-    forecast_entity.uses_forecast = True
-    forecast_entity.horizon_start = expected_start + 0.5
-    mock_runtime_data.input_entities[("Test Battery", (SECTION_STORAGE, CONF_CAPACITY))] = forecast_entity
-
-    # Scalar entity: no forecast, horizon_start is None (like initial_charge_percentage)
-    scalar_entity = MagicMock()
-    scalar_entity.uses_forecast = False
-    scalar_entity.horizon_start = None
-    mock_runtime_data.input_entities[("Test Battery", (SECTION_STORAGE, CONF_INITIAL_CHARGE_PERCENTAGE))] = (
-        scalar_entity
-    )
+    horizon = mock_horizon(mock_runtime_data)
+    horizon.periods_seconds = [60, 60, 300]
+    horizon.get_forecast_timestamps.return_value = (0.0, 60.0, 120.0, 420.0)
 
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
+    coordinator._network = Network(name="test", periods=np.array([1 / 60, 5 / 60, 5 / 60]))
 
-    result = coordinator._are_inputs_aligned()
+    periods_at_solve: list[np.ndarray] = []
 
-    assert result is True
-
-
-@pytest.mark.usefixtures("mock_battery_subentry")
-async def test_async_update_data_returns_existing_when_concurrent(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Coordinator returns existing data when optimization is in progress."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Simulate existing data and in-progress flag
-    existing_context = OptimizationContext(
-        hub_config={},
-        horizon_start=datetime.fromtimestamp(1000.0, tz=dt_util.UTC),
-        participants={},
-        source_states={},
-    )
-    existing_data = CoordinatorData(
-        context=existing_context,
-        outputs={"existing": {}},
-        started_at=datetime.now(UTC),
-        completed_at=datetime.now(UTC),
-    )
-    coordinator.data = existing_data
-    coordinator._optimization_in_progress = True
-
-    result = await coordinator._async_update_data()
-
-    assert result == existing_data
-
-
-@pytest.mark.usefixtures("mock_battery_subentry")
-async def test_async_update_data_raises_on_concurrent_first_refresh(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Coordinator raises UpdateFailed for concurrent calls during first refresh."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # No existing data, but in-progress flag set
-    coordinator._optimization_in_progress = True
-    assert coordinator.data is None
-
-    with pytest.raises(UpdateFailed, match="Concurrent optimization during first refresh"):
-        await coordinator._async_update_data()  # type: ignore[misc]
-
-
-@pytest.mark.usefixtures("mock_battery_subentry")
-async def test_async_update_data_clears_flags_in_finally(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Coordinator clears optimization flags even on exception."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
+    def capture_periods(_job: Any) -> float:
+        periods_at_solve.append(coordinator.network.periods.copy())
+        msg = "stop after capturing the solve inputs"
+        raise RuntimeError(msg)
 
     with (
-        patch.object(coordinator, "_load_from_input_entities", side_effect=UpdateFailed("test")),
-        pytest.raises(UpdateFailed),
+        patch.object(coordinator, "_load_from_input_stores", return_value={}),
+        patch.object(hass, "async_add_executor_job", side_effect=capture_periods),
+        pytest.raises(RuntimeError, match="stop after capturing"),
     ):
         await coordinator._async_update_data()
 
-    # Flags should be cleared by finally block
-    assert coordinator._optimization_in_progress is False
-    assert coordinator._pending_refresh is False
-
-
-@pytest.mark.usefixtures("mock_battery_subentry")
-async def test_load_from_input_entities_raises_without_runtime_data(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """Loading from input entities raises when runtime data unavailable."""
-    # Don't use mock_runtime_data fixture
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    with pytest.raises(UpdateFailed, match="Runtime data not available"):
-        coordinator._load_from_input_entities()
-
-
-def test_subscribe_to_input_entities_no_op_without_runtime_data(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_battery_subentry: ConfigSubentry,
-) -> None:
-    """Subscription does nothing when runtime data unavailable."""
-    # Don't use mock_runtime_data fixture
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Should not raise
-    coordinator._subscribe_to_input_entities()
-
-    # No subscriptions created
-    assert len(coordinator._state_change_unsubs) == 0
-
-
-def test_cleanup_clears_debounce_timer(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_battery_subentry: ConfigSubentry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """cleanup() cancels debounce timer if set."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    mock_timer_unsub = MagicMock()
-    coordinator._debounce_timer = mock_timer_unsub
-
-    coordinator.cleanup()
-
-    mock_timer_unsub.assert_called_once()
-    assert coordinator._debounce_timer is None
+    np.testing.assert_allclose(periods_at_solve[0], [1 / 60, 1 / 60, 5 / 60])
 
 
 @pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_signal_optimization_stale_optimizes_immediately_outside_cooldown(
+async def test_async_update_data_rebuilds_the_network_when_the_period_count_changes(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
     mock_runtime_data: HaeoRuntimeData,
 ) -> None:
-    """Trigger optimizes immediately when outside cooldown period."""
+    """An entity horizon that gains a period gets a network built for the new count, rather than failing every solve."""
+    horizon = mock_horizon(mock_runtime_data)
+    horizon.periods_seconds = [60, 60, 300, 300]
+    horizon.get_forecast_timestamps.return_value = (0.0, 60.0, 120.0, 420.0, 720.0)
+
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    # Set last optimization time far in the past (beyond cooldown)
-    coordinator._last_optimization_time = time.time() - 100.0
-    coordinator._debounce_seconds = 5.0
+    coordinator._network = Network(name="test", periods=np.array([1 / 60, 1 / 60, 5 / 60]))
 
-    with patch.object(coordinator, "_maybe_trigger_refresh") as mock_trigger:
-        coordinator.signal_optimization_stale()
+    periods_at_solve: list[np.ndarray] = []
 
-    mock_trigger.assert_called_once()
+    def capture_periods(_job: Any) -> float:
+        periods_at_solve.append(coordinator.network.periods.copy())
+        msg = "stop after capturing the solve inputs"
+        raise RuntimeError(msg)
+
+    with (
+        patch.object(coordinator, "_load_from_input_stores", return_value={}),
+        patch.object(hass, "async_add_executor_job", side_effect=capture_periods),
+        patch("custom_components.haeo.coordinator.coordinator.build_network", wraps=build_network) as rebuild,
+        pytest.raises(RuntimeError, match="stop after capturing"),
+    ):
+        await coordinator._async_update_data()
+
+    rebuild.assert_called_once()
+    assert rebuild.call_args.args[2] == [60, 60, 300, 300]
+    np.testing.assert_allclose(periods_at_solve[0], [1 / 60, 1 / 60, 5 / 60, 5 / 60])
 
 
 @pytest.mark.usefixtures("mock_battery_subentry")
-def test_load_from_input_entities_delegates_to_config_loader(
+def test_load_from_input_stores_delegates_to_config_loader(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
     mock_runtime_data: HaeoRuntimeData,
 ) -> None:
-    """Loading delegates to core config loader with HA state machine."""
+    """Loading delegates per participant to the value-based config loader.
+
+    Each element's resolved store values are collected by field path and
+    passed to ``load_element_config_from_values``.
+    """
     coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
 
-    mock_configs: dict[str, Any] = {"Test Battery": {"element_type": "battery", "name": "Test Battery"}}
+    # Populate a store whose resolved value should flow through to the loader.
+    field_path = (SECTION_STORAGE, CONF_CAPACITY)
+    mock_store = MagicMock()
+    mock_store.value = 42.0
+    mock_runtime_data.input_stores[("Test Battery", field_path)] = mock_store
+
+    loaded_config: dict[str, str] = {"element_type": "battery", "name": "Test Battery"}
     with patch(
-        "custom_components.haeo.coordinator.coordinator.load_element_configs",
-        return_value=mock_configs,
+        "custom_components.haeo.coordinator.coordinator.load_element_config_from_values",
+        return_value=loaded_config,
     ) as mock_load:
-        result = coordinator._load_from_input_entities()
+        result = coordinator._load_from_input_stores()
 
     mock_load.assert_called_once()
-    assert result == mock_configs
+    call_args = mock_load.call_args
+    assert call_args.args[0] == "Test Battery"
+    # The field_values mapping passed to the loader carries the store's value.
+    assert call_args.args[2] == {field_path: 42.0}
+    assert result == {"Test Battery": loaded_config}
 
 
-@pytest.mark.usefixtures("mock_battery_subentry")
-async def test_async_update_data_raises_when_runtime_data_none_in_body(
+def test_get_element_configs_raises_for_invalid_element_type(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
 ) -> None:
-    """Optimization raises when runtime data becomes None during execution."""
-    # Don't use mock_runtime_data fixture so _get_runtime_data returns None
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
+    """Reading configs raises for elements with invalid element types.
 
-    with pytest.raises(UpdateFailed, match="Runtime data not available"):
-        await coordinator._async_update_data()
-
-
-def test_load_from_input_entities_raises_for_invalid_element_type(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Loading raises error for elements with invalid element types."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    invalid_config: Any = {
-        "Invalid Element": {
-            CONF_ELEMENT_TYPE: "invalid_type",
-            CONF_NAME: "Invalid Element",
-        }
-    }
-    coordinator._participant_configs = invalid_config
-
-    with pytest.raises(ValueError, match="Unknown element type: invalid_type"):
-        coordinator._load_from_input_entities()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry")
-async def test_async_initialize_raises_without_runtime_data(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """async_initialize raises RuntimeError when runtime data is unavailable."""
-    # Don't use mock_runtime_data fixture - no runtime data set
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    with pytest.raises(RuntimeError, match="Runtime data not available"):
-        await coordinator.async_initialize()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_handle_element_update_logs_and_returns_on_load_error(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_handle_element_update logs exception and returns when load fails."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    coordinator.network = MagicMock()
-
-    # Mock _load_element_config to raise ValueError
-    with (
-        patch.object(
-            coordinator,
-            "_load_element_config",
-            side_effect=ValueError("Missing required field"),
+    The coordinator snapshots participant configs at construction via
+    ``get_element_configs``; this exercises that validation boundary directly.
+    """
+    invalid_subentry = ConfigSubentry(
+        data=MappingProxyType(
+            {
+                CONF_ELEMENT_TYPE: "invalid_type",
+                CONF_NAME: "Invalid Element",
+            }
         ),
-        patch.object(coordinator, "signal_optimization_stale") as trigger_mock,
-        patch("custom_components.haeo.coordinator.coordinator._LOGGER") as mock_logger,
-    ):
-        # Should not raise - logs and returns
+        subentry_type="invalid_type",
+        title="Invalid Element",
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(mock_hub_entry, invalid_subentry)
+
+    with pytest.raises(ValueError, match="Subentry 'Invalid Element' failed config validation"):
+        get_element_configs(mock_hub_entry, {"Invalid Element": invalid_subentry.subentry_id})
+
+
+@pytest.mark.usefixtures("mock_battery_subentry")
+async def test_changed_inputs_reach_the_network_at_the_next_optimization(
+    hass: HomeAssistant,
+    mock_hub_entry: MockConfigEntry,
+    mock_runtime_data: HaeoRuntimeData,
+) -> None:
+    """An element whose inputs change is updated from the configs the next optimization loads, and only then."""
+    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
+    coordinator._network = network_double()
+    updater = MagicMock()
+    coordinator._element_updaters = {"Test Battery": updater}
+    loaded = {"Test Battery": MagicMock()}
+
+    with patch.object(coordinator, "signal_optimization_stale") as signal:
         coordinator._handle_element_update("Test Battery")
+    signal.assert_called_once()
+    updater.assert_not_called()
 
-    # Trigger should NOT be called since we returned early
-    trigger_mock.assert_not_called()
+    for _ in range(2):
+        with (
+            patch.object(coordinator, "_load_from_input_stores", return_value=loaded),
+            patch.object(hass, "async_add_executor_job", new_callable=AsyncMock, side_effect=UpdateFailed("stop")),
+            pytest.raises(UpdateFailed, match="stop"),
+        ):
+            await coordinator._async_update_data()
 
-    # Should have logged the exception
-    mock_logger.exception.assert_called_once()
-    call_args = mock_logger.exception.call_args
-    assert "Failed to load config for element" in call_args[0][0]
-    assert "Test Battery" in call_args[0][1]
-
-
-@pytest.mark.usefixtures("mock_battery_subentry")
-def test_load_element_config_raises_for_unknown_element(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_load_element_config raises ValueError for unknown element name."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    with pytest.raises(ValueError, match="Element 'NonExistent' not found in participant configs"):
-        coordinator._load_element_config("NonExistent")
+    updater.assert_called_once_with(loaded["Test Battery"])
 
 
-@pytest.mark.usefixtures("mock_battery_subentry")
-def test_load_element_config_raises_without_runtime_data(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """_load_element_config raises ValueError when runtime data is unavailable."""
-    # Don't use mock_runtime_data fixture
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    with pytest.raises(ValueError, match="Runtime data not available when loading element 'Test Battery'"):
-        coordinator._load_element_config("Test Battery")
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry")
-def test_element_update_callback_calls_handle_element_update(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Created callback should call _handle_element_update with element name."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Create a callback for "Test Battery"
-    callback_fn = coordinator._create_element_update_callback("Test Battery")
-
-    # Mock _handle_element_update
-    with patch.object(coordinator, "_handle_element_update") as handle_mock:
-        # Call the callback with a mock event
-        mock_event = MagicMock()
-        callback_fn(mock_event)
-
-    # Verify _handle_element_update was called with correct element name
-    handle_mock.assert_called_once_with("Test Battery")
-
-
-# ===== Tests for auto-optimize control =====
-
-
-def test_auto_optimize_enabled_raises_when_no_switch(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """Auto-optimize raises error when no switch is available."""
-    # Create runtime data without auto_optimize_switch
-    from custom_components.haeo.horizon import HorizonManager  # noqa: PLC0415
-
-    mock_horizon: Any = MagicMock(spec=HorizonManager)
-    mock_hub_entry.runtime_data = HaeoRuntimeData(horizon_manager=mock_horizon)
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-    with pytest.raises(RuntimeError, match="auto_optimize_switch not available"):
-        _ = coordinator.auto_optimize_enabled
-
-
-def test_auto_optimize_enabled_reads_from_switch(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """Auto-optimize reads state from the switch entity."""
-    switch = mock_runtime_data.auto_optimize_switch
-    assert switch is not None
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Switch is on by default in fixture
-    assert coordinator.auto_optimize_enabled is True
-
-    # Change switch to off
-    switch.is_on = False
-    assert coordinator.auto_optimize_enabled is False
-
-    # Change switch back to on
-    switch.is_on = True
-    assert coordinator.auto_optimize_enabled is True
-
-
-def test_signal_optimization_stale_skips_when_auto_optimize_disabled(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """signal_optimization_stale does nothing when auto-optimize is disabled."""
-    switch = mock_runtime_data.auto_optimize_switch
-    assert switch is not None
-
-    # Set switch to off
-    switch.is_on = False
-
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Set initial state - _optimization_in_progress False, no pending
-    coordinator._optimization_in_progress = False
-    coordinator._pending_refresh = False
-
-    # Call signal_optimization_stale - should return early due to auto_optimize_enabled=False
-    coordinator.signal_optimization_stale()
-
-    # State should remain unchanged (no pending refresh set, no timers scheduled)
-    assert coordinator._pending_refresh is False
-    assert coordinator._debounce_timer is None
-
-
-def test_apply_auto_optimize_state_pauses_horizon_manager(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_apply_auto_optimize_state pauses horizon manager when disabled."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Apply disabled state
-    coordinator._apply_auto_optimize_state(is_enabled=False)
-
-    # Horizon manager pause should have been called
-    _get_mock_horizon(mock_runtime_data).pause.assert_called_once()
-
-
-def test_apply_auto_optimize_state_resumes_horizon_manager(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_apply_auto_optimize_state resumes horizon manager when enabled."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Apply enabled state
-    coordinator._apply_auto_optimize_state(is_enabled=True)
-
-    # Horizon manager resume should have been called
-    _get_mock_horizon(mock_runtime_data).resume.assert_called_once()
-
-
-def test_apply_auto_optimize_state_no_op_without_runtime_data(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """_apply_auto_optimize_state does nothing when runtime_data is None."""
-    # Don't set runtime_data
+def test_coordinator_requires_runtime_data(hass: HomeAssistant, mock_hub_entry: MockConfigEntry) -> None:
+    """The coordinator reads its entry's runtime data, so the entry must have it first."""
     mock_hub_entry.runtime_data = None
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Should not raise - just return early
-    coordinator._apply_auto_optimize_state(is_enabled=True)
-    coordinator._apply_auto_optimize_state(is_enabled=False)
-
-
-def test_handle_auto_optimize_switch_change_on_enables(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_handle_auto_optimize_switch_change resumes horizon and triggers optimization when turned on."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Create mock event for switch turning ON
-    new_state = MagicMock(spec=State)
-    new_state.state = STATE_ON
-    event_data: EventStateChangedData = {
-        "entity_id": "switch.haeo_auto_optimize",
-        "old_state": None,
-        "new_state": new_state,
-    }
-    event = MagicMock()
-    event.data = event_data
-
-    # Patch async_create_task to capture the coroutine and prevent unawaited warning
-    created_tasks: list[Any] = []
-
-    def capture_task(coro: Any) -> None:
-        # Close the coroutine to avoid unawaited warning
-        coro.close()
-        created_tasks.append(coro)
-
-    with patch.object(hass, "async_create_task", side_effect=capture_task):
-        coordinator._handle_auto_optimize_switch_change(event)
-
-    # Should resume horizon manager
-    _get_mock_horizon(mock_runtime_data).resume.assert_called()
-    # Should have created a task for optimization
-    assert len(created_tasks) == 1
-
-
-def test_handle_auto_optimize_switch_change_off_pauses(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_handle_auto_optimize_switch_change pauses horizon when turned off."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Create mock event for switch turning OFF
-    new_state = MagicMock(spec=State)
-    new_state.state = STATE_OFF
-    event_data: EventStateChangedData = {
-        "entity_id": "switch.haeo_auto_optimize",
-        "old_state": None,
-        "new_state": new_state,
-    }
-    event = MagicMock()
-    event.data = event_data
-
-    coordinator._handle_auto_optimize_switch_change(event)
-
-    # Should pause horizon manager
-    _get_mock_horizon(mock_runtime_data).pause.assert_called()
-
-
-def test_handle_auto_optimize_switch_change_none_state_returns_early(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-    mock_runtime_data: HaeoRuntimeData,
-) -> None:
-    """_handle_auto_optimize_switch_change returns early when new_state is None."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Create mock event with None new_state
-    event_data: EventStateChangedData = {
-        "entity_id": "switch.haeo_auto_optimize",
-        "old_state": None,
-        "new_state": None,
-    }
-    event = MagicMock()
-    event.data = event_data
-
-    # Reset mock to track new calls
-    _get_mock_horizon(mock_runtime_data).reset_mock()
-
-    coordinator._handle_auto_optimize_switch_change(event)
-
-    # Should NOT have called pause or resume
-    _get_mock_horizon(mock_runtime_data).pause.assert_not_called()
-    _get_mock_horizon(mock_runtime_data).resume.assert_not_called()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry", "mock_runtime_data")
-async def test_async_run_optimization_runs_when_inputs_aligned(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """async_run_optimization runs optimization when inputs are aligned."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Mock _are_inputs_aligned to return True
-    with (
-        patch.object(coordinator, "_are_inputs_aligned", return_value=True),
-        patch.object(coordinator, "async_refresh", new_callable=AsyncMock) as refresh_mock,
-    ):
-        await coordinator.async_run_optimization()
-
-    refresh_mock.assert_called_once()
-
-
-@pytest.mark.usefixtures("mock_battery_subentry", "mock_grid_subentry", "mock_runtime_data")
-async def test_async_run_optimization_skips_when_inputs_not_aligned(
-    hass: HomeAssistant,
-    mock_hub_entry: MockConfigEntry,
-) -> None:
-    """async_run_optimization skips when inputs are not aligned."""
-    coordinator = HaeoDataUpdateCoordinator(hass, mock_hub_entry)
-
-    # Mock _are_inputs_aligned to return False
-    with (
-        patch.object(coordinator, "_are_inputs_aligned", return_value=False),
-        patch.object(coordinator, "async_refresh", new_callable=AsyncMock) as refresh_mock,
-    ):
-        await coordinator.async_run_optimization()
-
-    # async_refresh should not be called
-    refresh_mock.assert_not_called()
-
-
-# --- OptimizationContext tests ---
-
-
-def test_build_optimization_context_collects_source_states() -> None:
-    """_build_optimization_context collects source states from all input entities."""
-    mock_state1 = State("sensor.power1", "100")
-    mock_state2 = State("sensor.power2", "200")
-
-    mock_entity1 = MagicMock()
-    mock_entity1.captured_source_states = {"sensor.power1": mock_state1}
-
-    mock_entity2 = MagicMock()
-    mock_entity2.captured_source_states = {"sensor.power2": mock_state2}
-
-    input_entities = {
-        ("Battery", ("basic", "power")): mock_entity1,
-        ("Solar", ("basic", "forecast")): mock_entity2,
-    }
-
-    mock_horizon = MagicMock()
-    mock_horizon.current_start_time = datetime.fromtimestamp(1000.0, tz=dt_util.UTC)
-
-    participant_configs: Any = {
-        "Battery": {"element_type": "battery", "basic": {"capacity": 10.0}},
-        "Solar": {"element_type": "solar", "basic": {"forecast": "sensor.solar"}},
-    }
-
-    context = _build_optimization_context(
-        hub_config={"tier_1_count": 2, "tier_1_duration": 60},
-        participant_configs=participant_configs,
-        input_entities=input_entities,
-        horizon_manager=mock_horizon,
-    )
-
-    assert "sensor.power1" in context.source_states
-    assert "sensor.power2" in context.source_states
-    assert context.source_states["sensor.power1"] == mock_state1
-    assert context.source_states["sensor.power2"] == mock_state2
-
-
-def test_build_optimization_context_captures_horizon_start() -> None:
-    """_build_optimization_context captures horizon start time as datetime."""
-    mock_horizon = MagicMock()
-    expected_time = datetime.fromtimestamp(1000.0, tz=dt_util.UTC)
-    mock_horizon.current_start_time = expected_time
-
-    context = _build_optimization_context(
-        hub_config={"tier_1_count": 2, "tier_1_duration": 60},
-        participant_configs={},
-        input_entities={},
-        horizon_manager=mock_horizon,
-    )
-
-    assert context.horizon_start == expected_time
-
-
-def test_build_optimization_context_falls_back_to_utcnow_when_no_start_time() -> None:
-    """_build_optimization_context uses datetime.now(UTC) when horizon has no start time."""
-    mock_horizon = MagicMock()
-    mock_horizon.current_start_time = None
-
-    context = _build_optimization_context(
-        hub_config={"tier_1_count": 2, "tier_1_duration": 60},
-        participant_configs={},
-        input_entities={},
-        horizon_manager=mock_horizon,
-    )
-
-    assert context.horizon_start is not None
-    assert isinstance(context.horizon_start, datetime)
-
-
-def test_optimization_context_is_immutable() -> None:
-    """OptimizationContext is frozen and cannot be modified."""
-    context = OptimizationContext(
-        hub_config={},
-        horizon_start=datetime.fromtimestamp(1000.0, tz=dt_util.UTC),
-        participants={},
-        source_states={},
-    )
-
-    with pytest.raises(AttributeError):
-        context.participants = {}  # type: ignore[misc]
-
-    with pytest.raises(AttributeError):
-        context.source_states = {}  # type: ignore[misc]
-
-    with pytest.raises(AttributeError):
-        context.horizon_start = datetime.fromtimestamp(2000.0, tz=dt_util.UTC)  # type: ignore[misc]
+    with pytest.raises(RuntimeError, match="runtime data must be set"):
+        HaeoDataUpdateCoordinator(hass, mock_hub_entry)

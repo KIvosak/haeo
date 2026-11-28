@@ -11,13 +11,20 @@ Tests cover:
 - Edge cases (empty forecasts, constant values, misaligned timestamps)
 
 Cycling behavior (forecast shorter than horizon) is tested in test_forecast_cycle.py.
-Tests use simple integer timestamps to avoid datetime complexity.
+Tests use simple integer timestamps to avoid datetime complexity, except where a forecast steps:
+a step moves its earlier point back one ulp, which only survives the cycle arithmetic at realistic
+epoch timestamps.
 """
+
+import itertools
 
 import numpy as np
 import pytest
 
+from custom_components.haeo.core.data.util.forecast_cycle import normalize_forecast_cycle
 from custom_components.haeo.core.data.util.forecast_fuser import fuse_to_boundaries, fuse_to_intervals
+
+_EPOCH = 1_700_000_000.0
 
 
 @pytest.mark.parametrize(
@@ -124,25 +131,28 @@ from custom_components.haeo.core.data.util.forecast_fuser import fuse_to_boundar
         pytest.param(
             50.0,
             [
-                (0.0, 100.0),
-                (np.nextafter(1000.0, -np.inf), 100.0),
-                (1000.0, 200.0),
-                (np.nextafter(2000.0, -np.inf), 200.0),
+                (_EPOCH, 100.0),
+                (np.nextafter(_EPOCH + 1000.0, -np.inf), 100.0),
+                (_EPOCH + 1000.0, 200.0),
+                (np.nextafter(_EPOCH + 2000.0, -np.inf), 200.0),
             ],
-            [0, 500, 1000, 1500, 2000],
-            # Interval [0,500]: present value override = 50.0
-            # Interval [500,1000]: trapezoidal from 500 to 1000, includes step at boundary
-            #   - Most of interval at 100, but includes point at t=1000 with value=200
-            #   - Result: ~150 (average of 100 and 200 at the boundary)
-            # Interval [1000,1500]: constant at 200
-            # Interval [1500,2000]: constant at 200
-            [50.0, 150.0, 200.0, 200.0],
+            [_EPOCH + t for t in (0, 500, 1000, 1500, 2000)],
+            # The step at 1000 ends the interval before it at 100 and starts the one after it at 200
+            [50.0, 100.0, 200.0, 200.0],
             id="step_function_integration",
+        ),
+        pytest.param(
+            None,
+            [(_EPOCH + hour * 3600, float(hour)) for hour in range(25)],
+            [_EPOCH + hour * 3600 for hour in (23, 24, 25)],
+            # The whole-day forecast reaches 24 at the end of the day, then repeats from 0
+            [23.5, 0.5],
+            id="cycle_wrap_on_boundary",
         ),
     ],
 )
 def test_fuse_to_intervals(
-    present_value: float,
+    present_value: float | None,
     forecast_series: list[tuple[int, float]],
     horizon_times: list[int],
     expected: list[float],
@@ -224,6 +234,25 @@ def test_neither_forecast_nor_present_value_raises_error() -> None:
             [100.0, 150.0, 200.0, 250.0],
             id="no_present_value_uses_forecast",
         ),
+        pytest.param(
+            None,
+            [
+                (_EPOCH, 100.0),
+                (np.nextafter(_EPOCH + 1000.0, -np.inf), 100.0),
+                (_EPOCH + 1000.0, 200.0),
+                (_EPOCH + 2000.0, 200.0),
+            ],
+            [_EPOCH + t for t in (0, 500, 1000, 1500)],
+            [100.0, 100.0, 200.0, 200.0],
+            id="step_on_boundary_samples_later_value",
+        ),
+        pytest.param(
+            None,
+            [(_EPOCH + hour * 3600, float(hour)) for hour in range(25)],
+            [_EPOCH + hour * 3600 for hour in (23, 24, 25)],
+            [23.0, 0.0, 1.0],
+            id="cycle_wrap_on_boundary_samples_later_value",
+        ),
     ],
 )
 def test_fuse_to_boundaries(
@@ -253,3 +282,117 @@ def test_fuse_to_boundaries_raises_when_no_data() -> None:
     """Test that missing both forecast_series and present_value raises ValueError."""
     with pytest.raises(ValueError, match="Either forecast_series or present_value must be provided"):
         fuse_to_boundaries(None, [], [0, 1000, 2000])
+
+
+def _reference_interval_averages(
+    present_value: float | None,
+    forecast_series: list[tuple[float, float]],
+    horizon_times: list[float],
+) -> list[float]:
+    """Average each interval with a trapezoid over its own boundaries and the block points strictly inside it."""
+    # The forecast repeats every cycle, from one cycle before the horizon to past its end
+    block, cycle = normalize_forecast_cycle(forecast_series, horizon_times[0])
+    repeats = range(-1, int(np.ceil((horizon_times[-1] - horizon_times[0]) / cycle)) + 2)
+    times = np.array([time + i * cycle for i in repeats for time, _ in block])
+    values = np.array([value for _ in repeats for _, value in block])
+    result: list[float] = []
+    for start, end in itertools.pairwise(horizon_times):
+        inside = (times > start) & (times < end)
+        knot_times = np.concatenate([[start], times[inside], [end]])
+        knot_values = np.concatenate(
+            [[np.interp(start, times, values)], values[inside], [np.interp(end, times, values)]]
+        )
+        result.append(float(np.trapezoid(knot_values, knot_times) / (end - start)))
+    if present_value is not None:
+        result[0] = present_value
+    return result
+
+
+def _random_case(seed: int) -> tuple[float | None, list[tuple[float, float]], list[float]]:
+    rng = np.random.default_rng(seed)
+    widths = rng.choice([60.0, 300.0, 900.0, 1800.0, 3600.0], int(rng.integers(2, 80)))
+    horizon = (_EPOCH + np.concatenate([[0.0], np.cumsum(widths)])).tolist()
+    times = np.sort(_EPOCH + rng.uniform(-7200.0, 2 * 86400.0, int(rng.integers(1, 60))))
+    # Put some points exactly on horizon boundaries
+    on_boundary = rng.choice(horizon, min(len(times), 3), replace=False)
+    times = np.sort(np.concatenate([times, on_boundary]))
+    series = list(zip(times.tolist(), rng.normal(3.0, 2.0, len(times)).tolist(), strict=True))
+    return (None if seed % 2 else 1.5), series, horizon
+
+
+@pytest.mark.parametrize(
+    ("present_value", "forecast_series", "horizon_times"),
+    [
+        pytest.param(
+            None,
+            [(_EPOCH, 100.0), (np.nextafter(_EPOCH + 1000.0, -np.inf), 100.0), (_EPOCH + 1000.0, 200.0)],
+            [_EPOCH + t for t in (0.0, 500.0, 1000.0, 1500.0)],
+            id="step_on_boundary",
+        ),
+        pytest.param(
+            None,
+            [(_EPOCH, 1.0), (_EPOCH + 1000.0, 1.0), (_EPOCH + 1000.0, 2.0), (_EPOCH + 2000.0, 2.0)],
+            [_EPOCH + t for t in (0.0, 500.0, 1000.0, 1500.0, 2000.0)],
+            id="duplicate_timestamps_on_boundary",
+        ),
+        pytest.param(
+            None,
+            [(_EPOCH + 2000.0, 5.0), (_EPOCH + 2600.0, 8.0)],
+            [_EPOCH + t for t in (0.0, 1000.0, 3000.0, 4000.0)],
+            id="forecast_starts_inside_horizon",
+        ),
+        pytest.param(
+            2.0,
+            [(_EPOCH - 5000.0, 1.0), (_EPOCH + 100.0, 4.0), (_EPOCH + 200.0, 2.0), (_EPOCH + 9000.0, 6.0)],
+            [_EPOCH + t for t in (0.0, 300.0, 600.0)],
+            id="points_inside_one_interval_and_beyond_horizon",
+        ),
+        *(pytest.param(*_random_case(seed), id=f"random_{seed}") for seed in range(20)),
+    ],
+)
+def test_fuse_to_intervals_matches_per_interval_trapezoids(
+    present_value: float | None,
+    forecast_series: list[tuple[float, float]],
+    horizon_times: list[float],
+) -> None:
+    """Interval averages match integrating each interval on its own."""
+    expected = _reference_interval_averages(present_value, forecast_series, horizon_times)
+
+    assert fuse_to_intervals(present_value, forecast_series, horizon_times) == pytest.approx(expected, rel=1e-12)
+
+
+def test_interpolation_context_before_horizon_start() -> None:
+    """Test that interpolation at horizon_start uses prior cycle data, not flat extrapolation.
+
+    When normalize_forecast_cycle wraps a forecast, the first block point may be
+    well after horizon_start. Without a prior cycle, np.interp flat-extrapolates
+    from the first point, giving incorrect values.
+    """
+    # Solar-like ramp over 24h
+    forecast: list[tuple[int, float]] = [
+        (0, 0.0),
+        (21600, 0.5),
+        (43200, 1.0),
+        (64800, 0.5),
+        (86400, 0.0),
+    ]
+
+    # Horizon at t=50000 falls between noon (43200, 1.0) and 6pm (64800, 0.5)
+    horizon_start = 50000.0
+    expected_value = 1.0 + (50000 - 43200) / (64800 - 43200) * (0.5 - 1.0)
+
+    result = fuse_to_boundaries(None, forecast, [horizon_start, horizon_start + 10000])
+
+    # Without the prior cycle fix, this returns 0.5 (flat extrapolation from first block point)
+    assert result[0] == pytest.approx(expected_value, abs=0.01)
+
+
+def test_whole_day_forecast_ramps_to_its_end_value_before_repeating() -> None:
+    """A forecast ending at its start's time of day reaches its last value, then repeats from its first."""
+    # Six-hourly points from midnight to the next midnight
+    forecast: list[tuple[int, float]] = [(hour * 3600, hour / 6) for hour in range(0, 25, 6)]
+    horizon_times = [hour * 3600.0 for hour in (7, 21, 23, 25)]
+
+    result = fuse_to_boundaries(None, forecast, horizon_times)
+
+    assert result == pytest.approx([7 / 6, 3.5, 23 / 6, 1 / 6])

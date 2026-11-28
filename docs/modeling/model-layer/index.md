@@ -1,4 +1,4 @@
-# Model Layer
+# Model layer
 
 The Model Layer provides mathematical building blocks for HAEO's linear programming formulation.
 Elements at this layer define decision variables, constraints, and cost contributions that the optimizer uses to find optimal energy schedules.
@@ -41,8 +41,9 @@ Each element contributes constraints governing its operation.
 The complete constraint set is the union of all element constraints plus network-wide power balance.
 
 **Objective function**:
-Each element may contribute cost terms.
-The total objective is the sum of all element cost contributions.
+Each element contributes primary cost terms via `@cost` methods.
+Connection elements also contribute a secondary time-preference objective.
+The network sums primary and secondary contributions separately and solves lexicographically.
 
 ## Declarative constraint aggregation
 
@@ -80,7 +81,7 @@ $$
 
 This selective rebuilding (warm start optimization) is more efficient than reconstructing the entire problem, particularly when only a subset of forecasts or parameters change between optimization cycles.
 
-## Next Steps
+## Next steps
 
 <div class="grid cards" markdown>
 
@@ -88,7 +89,7 @@ This selective rebuilding (warm start optimization) is more efficient than recon
 
     ---
 
-    Battery and Node model elements for storage and power balance.
+    The building blocks that produce, consume, store, or read power.
 
     [:material-arrow-right: Element types](elements/index.md)
 

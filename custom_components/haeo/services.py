@@ -4,7 +4,6 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
-from typing import Any
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -12,6 +11,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.json import ExtendedJSONEncoder
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.system_info import async_get_system_info
 from homeassistant.loader import Manifest, async_get_custom_components, async_get_integration
 from homeassistant.setup import async_get_domain_setup_times
@@ -26,6 +26,7 @@ SERVICE_SAVE_DIAGNOSTICS = "save_diagnostics"
 SERVICE_OPTIMIZE = "optimize"
 ATTR_CONFIG_ENTRY = "config_entry"
 ATTR_TIMESTAMP = "time"
+ATTR_IMMEDIATE = "immediate"
 
 
 def _format_manifest(manifest: Manifest) -> Manifest:
@@ -40,7 +41,7 @@ def _format_manifest(manifest: Manifest) -> Manifest:
     return manifest_copy
 
 
-async def _build_diagnostics_payload(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
+async def _build_diagnostics_payload(hass: HomeAssistant, data: dict[str, object]) -> dict[str, object]:
     """Build full diagnostics payload matching Home Assistant's format.
 
     Includes system info, custom components, integration manifest, and setup times.
@@ -78,6 +79,26 @@ async def _build_diagnostics_payload(hass: HomeAssistant, data: dict[str, Any]) 
     }
 
 
+async def async_save_diagnostics(hass: HomeAssistant, data: dict[str, object], kind: str, time: datetime) -> Path:
+    """Write a diagnostics file named for its kind and time, and return its path.
+
+    Files go to ``haeo/diagnostics`` in the configuration directory, in the format
+    Home Assistant's own diagnostics download uses.
+    """
+    # Microseconds keep files written in the same second apart
+    filepath = Path(hass.config.path("haeo", "diagnostics", f"{kind}_{time:%Y-%m-%d_%H%M%S.%f}.json"))
+    output = await _build_diagnostics_payload(hass, data)
+
+    def write_diagnostics() -> None:
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        with filepath.open("w", encoding="utf-8") as f:
+            json.dump(output, f, indent=2, cls=ExtendedJSONEncoder)
+
+    await hass.async_add_executor_job(write_diagnostics)
+    _LOGGER.info("HAEO diagnostics saved to %s", filepath)
+    return filepath
+
+
 async def async_setup_services(hass: HomeAssistant) -> None:
     """Set up HAEO services."""
 
@@ -88,6 +109,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         entry_id = call.data[ATTR_CONFIG_ENTRY]
         target_timestamp: datetime | None = call.data.get(ATTR_TIMESTAMP)
+        # The datetime selector sends a time without a zone, which means Home
+        # Assistant's; left naive, the recorder would read it in the OS zone
+        if target_timestamp is not None and target_timestamp.tzinfo is None:
+            target_timestamp = target_timestamp.replace(tzinfo=dt_util.get_default_time_zone())
 
         # Validate config entry exists
         entry = hass.config_entries.async_get_entry(entry_id)
@@ -114,6 +139,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 translation_placeholders={"entry_id": entry_id, "state": str(entry.state)},
             )
 
+        # Past states come from the recorder
+        if target_timestamp is not None and "recorder" not in hass.config.components:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="recorder_not_loaded")
+
         # Get diagnostics data — pass target_time for historical, omit for current
         result = await collect_diagnostics(hass, entry, target_time=target_timestamp)
 
@@ -128,40 +157,24 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 },
             )
 
-        # Generate filename with timestamp (microseconds for uniqueness)
-        file_timestamp = (target_timestamp or dt_util.now()).strftime("%Y-%m-%d_%H%M%S.%f")
-        filename = f"diagnostics_{file_timestamp}.json"
-        filepath = Path(hass.config.path("haeo", "diagnostics", filename))
+        await async_save_diagnostics(hass, result.to_dict(), "diagnostics", target_timestamp or dt_util.now())
 
-        # Build full diagnostics payload matching Home Assistant's format
-        output = await _build_diagnostics_payload(hass, result.to_dict())
-
-        # Write to file (in executor to avoid blocking)
-        def write_diagnostics() -> None:
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            with filepath.open("w", encoding="utf-8") as f:
-                json.dump(output, f, indent=2, cls=ExtendedJSONEncoder)
-
-        await hass.async_add_executor_job(write_diagnostics)
-
-        _LOGGER.info("HAEO diagnostics saved to %s", filepath)
-
-    # Build schema - only include timestamp if recorder is available
-    schema_fields: dict[vol.Marker, Any] = {vol.Required(ATTR_CONFIG_ENTRY): cv.string}
-    if "recorder" in hass.config.components:
-        schema_fields[vol.Optional(ATTR_TIMESTAMP)] = cv.datetime
-
-    hass.services.async_register(
+    # The file goes into the configuration directory and holds the whole HAEO configuration,
+    # which only administrators can read through Home Assistant's own diagnostics download
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_SAVE_DIAGNOSTICS,
         async_handle_save_diagnostics,
-        schema=vol.Schema(schema_fields),
+        schema=vol.Schema({vol.Required(ATTR_CONFIG_ENTRY): cv.string, vol.Optional(ATTR_TIMESTAMP): cv.datetime}),
     )
 
     async def async_handle_run_optimizer(call: ServiceCall) -> None:
         """Handle the run_optimizer service call.
 
-        Manually triggers optimization, bypassing debouncing and the auto-optimize setting.
+        Returns once the next optimization has finished, whatever the auto-optimize
+        setting. It starts at once unless the call turns immediate off, which waits
+        out the debounce window.
         """
         # Import here to avoid circular imports
         from . import HaeoConfigEntry  # noqa: PLC0415
@@ -194,7 +207,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             )
 
         # Get runtime data and coordinator
-        typed_entry: HaeoConfigEntry = entry  # type: ignore[assignment]
+        typed_entry: HaeoConfigEntry = entry
         runtime_data = typed_entry.runtime_data
         if not runtime_data or not runtime_data.coordinator:
             raise ServiceValidationError(
@@ -203,13 +216,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 translation_placeholders={"entry_id": entry_id, "state": "no coordinator"},
             )
 
-        # Run optimization
         _LOGGER.info("Running optimization for %s (manual trigger)", entry_id)
-        await runtime_data.coordinator.async_run_optimization()
+        await runtime_data.coordinator.async_run_optimization(immediate=call.data[ATTR_IMMEDIATE])
 
     hass.services.async_register(
         DOMAIN,
         SERVICE_OPTIMIZE,
         async_handle_run_optimizer,
-        schema=vol.Schema({vol.Required(ATTR_CONFIG_ENTRY): cv.string}),
+        schema=vol.Schema(
+            {vol.Required(ATTR_CONFIG_ENTRY): cv.string, vol.Optional(ATTR_IMMEDIATE, default=True): cv.boolean}
+        ),
     )

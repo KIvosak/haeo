@@ -1,12 +1,12 @@
 """Grid element schema definitions."""
 
-from typing import Annotated, Any, Final, Literal, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
 
 from custom_components.haeo.core.model.const import OutputType
-from custom_components.haeo.core.schema import ConstantValue, EntityValue, NoneValue
+from custom_components.haeo.core.schema import ConstantValue, EntityValue
 from custom_components.haeo.core.schema.elements.element_type import ElementType
 from custom_components.haeo.core.schema.field_hints import FieldHint, SectionHints
 from custom_components.haeo.core.schema.sections import (
@@ -24,26 +24,19 @@ from custom_components.haeo.core.schema.sections import (
 
 ELEMENT_TYPE = ElementType.GRID
 
-OPTIONAL_INPUT_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        CONF_MAX_POWER_SOURCE_TARGET,
-        CONF_MAX_POWER_TARGET_SOURCE,
-    }
-)
-
 
 class GridPricingConfig(TypedDict):
     """Directional pricing configuration with required values."""
 
-    price_source_target: EntityValue | ConstantValue | NoneValue
-    price_target_source: EntityValue | ConstantValue | NoneValue
+    price_source_target: EntityValue | ConstantValue
+    price_target_source: EntityValue | ConstantValue
 
 
 class GridPricingData(TypedDict):
     """Loaded directional pricing values with required entries."""
 
-    price_source_target: NDArray[np.floating[Any]] | float
-    price_target_source: NDArray[np.floating[Any]] | float
+    price_source_target: NDArray[np.float64] | float
+    price_target_source: NDArray[np.float64] | float
 
 
 class GridConfigSchema(ConnectedCommonConfig):
@@ -56,12 +49,12 @@ class GridConfigSchema(ConnectedCommonConfig):
             {
                 CONF_PRICE_SOURCE_TARGET: FieldHint(
                     output_type=OutputType.PRICE,
-                    direction="-",
+                    direction="+",
                     time_series=True,
                 ),
                 CONF_PRICE_TARGET_SOURCE: FieldHint(
                     output_type=OutputType.PRICE,
-                    direction="+",
+                    direction="-",
                     time_series=True,
                 ),
             }
@@ -104,7 +97,6 @@ __all__ = [
     "CONF_PRICE_SOURCE_TARGET",
     "CONF_PRICE_TARGET_SOURCE",
     "ELEMENT_TYPE",
-    "OPTIONAL_INPUT_FIELDS",
     "SECTION_POWER_LIMITS",
     "SECTION_PRICING",
     "GridConfigData",

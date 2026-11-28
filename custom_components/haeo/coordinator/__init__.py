@@ -8,12 +8,14 @@ from .coordinator import (
     CoordinatorOutput,
     ForecastPoint,
     HaeoDataUpdateCoordinator,
-    _build_coordinator_output,  # pyright: ignore[reportPrivateUsage] (exported for testing)
-    _build_optimization_context,  # pyright: ignore[reportPrivateUsage] (exported for testing)
-    _localize_currency,  # pyright: ignore[reportPrivateUsage] (exported for testing)
+    SubentryDevices,
+    build_coordinator_output,
+    build_optimization_context,
     detect_currency_symbol,
+    forecast_datetimes,
+    price_currency_sources,
 )
-from .network import create_network, evaluate_network_connectivity, update_element
+from .network import evaluate_network_connectivity
 
 __all__ = [
     "STATUS_OPTIONS",
@@ -22,11 +24,11 @@ __all__ = [
     "ForecastPoint",
     "HaeoDataUpdateCoordinator",
     "OptimizationContext",
-    "_build_coordinator_output",
-    "_build_optimization_context",
-    "_localize_currency",
-    "create_network",
+    "SubentryDevices",
+    "build_coordinator_output",
+    "build_optimization_context",
     "detect_currency_symbol",
     "evaluate_network_connectivity",
-    "update_element",
+    "forecast_datetimes",
+    "price_currency_sources",
 ]

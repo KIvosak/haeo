@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Literal, TypedDict, TypeGuard
+from collections.abc import Callable, Mapping
+from typing import Literal, TypedDict, TypeGuard
 
 VALUE_TYPE_CONNECTION_TARGET = "connection_target"
 
@@ -23,7 +23,7 @@ def as_connection_target(value: str) -> ConnectionTargetValue:
     return {"type": VALUE_TYPE_CONNECTION_TARGET, "value": value}
 
 
-def is_connection_target(value: Any) -> TypeGuard[ConnectionTargetValue]:
+def is_connection_target(value: object) -> TypeGuard[ConnectionTargetValue]:
     """Return True if value is a connection target schema value."""
     if not isinstance(value, Mapping):
         return False
@@ -37,7 +37,7 @@ def extract_connection_target(value: ConnectionTargetValue) -> str:
     return value["value"]
 
 
-def normalize_connection_target(value: ConnectionTargetValue | str) -> ConnectionTargetValue:
+def normalize_connection_target(value: object) -> ConnectionTargetValue:
     """Normalize a connection target input into a schema value."""
     if is_connection_target(value):
         return value
@@ -59,6 +59,22 @@ def get_connection_target_name(value: ConnectionTargetValue | str | None) -> str
     raise TypeError(msg)
 
 
+def map_connection_targets(config: Mapping[str, object], resolve: Callable[[str], str]) -> dict[str, object]:
+    """Return config with every connection target in it renamed to what resolve returns for its name."""
+    return {key: _map_connection_targets_in(value, resolve) for key, value in config.items()}
+
+
+def _map_connection_targets_in(value: object, resolve: Callable[[str], str]) -> object:
+    """Return a config value with the connection targets in it renamed."""
+    if is_connection_target(value):
+        return as_connection_target(resolve(value["value"]))
+    if isinstance(value, Mapping):
+        return {key: _map_connection_targets_in(item, resolve) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_map_connection_targets_in(item, resolve) for item in value]
+    return value
+
+
 __all__ = [
     "ConnectionTarget",
     "ConnectionTargetValue",
@@ -66,5 +82,6 @@ __all__ = [
     "extract_connection_target",
     "get_connection_target_name",
     "is_connection_target",
+    "map_connection_targets",
     "normalize_connection_target",
 ]

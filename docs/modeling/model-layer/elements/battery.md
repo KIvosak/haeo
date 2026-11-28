@@ -1,4 +1,4 @@
-# Battery Model
+# Battery model
 
 This page explains how HAEO models battery storage systems using linear programming.
 
@@ -8,27 +8,30 @@ A battery in HAEO's model layer is a single-section energy storage device with:
 
 - **Energy capacity**: Maximum stored energy
 - **Cumulative energy tracking**: Monotonically increasing charge/discharge variables
-- **State of charge constraints**: Energy bounds within capacity
+- **State of charge constraints**: Energy bounds within capacity, and min and max charge kept with priced slack
 - **Power balance**: Integration with network through connections
 
 !!! note "Multi-Section Batteries"
 
-    Complex battery behavior (undercharge/overcharge ranges and cost penalties) is implemented at the [device adapter layer](../../device-layer/battery.md) using SOC pricing on the connection.
+    Requirements that span batteries, such as holding back energy for an outage, are [Buffer](../../device-layer/buffer.md) elements measured from a level or the min and max charge.
     For explicit multi-section modeling, compose [Battery Section](../../device-layer/battery_section.md) elements with Connection elements.
 
-## Model Formulation
+## Model formulation
 
 The battery model follows the [fence post pattern](../../index.md#power-and-energy-discretization) used throughout HAEO's optimization.
 Power variables (charge/discharge rates) represent average power over each period and have $T$ values indexed as $t \in \{0, 1, \ldots, T-1\}$.
 Energy variables (stored energy) represent instantaneous values at time boundaries and have $T+1$ values indexed as $t \in \{0, 1, \ldots, T\}$.
 Power is calculated from the change in energy between consecutive boundaries divided by the period duration.
 
-### Decision Variables
+### Decision variables
 
 For each time step $t \in \{0, 1, \ldots, T\}$ (note: $T+1$ time points for energy state):
 
 - $E_{\text{in}}(t)$: Cumulative energy charged into battery (kWh, monotonically increasing)
+
 - $E_{\text{out}}(t)$: Cumulative energy discharged from battery (kWh, monotonically increasing)
+
+- $s_{\min}(t), s_{\max}(t) \geq 0$: Energy below the min charge and above the max charge (kWh), for $t \in \{1, \ldots, T\}$
 
 **Initial conditions**:
 
@@ -45,13 +48,16 @@ For each time step $t \in \{0, 1, \ldots, T\}$ (note: $T+1$ time points for ener
 
 **Optional parameters**:
 
+- $E_{\min}(t)$: Min charge in kWh, default 0 - `min_charge`
+- $E_{\max}(t)$: Max charge in kWh, default $C(t)$ - `max_charge`
+- $c_{\text{limit}}(t)$: Holding cost for energy outside the min and max charge (\$/kWh/h), required with either limit - `charge_limit_cost`
 - $v_{\text{salvage}}$: Terminal value of stored energy (\$/kWh) - `salvage_value`
 - `outbound_tags`: Tags that discharged power can be placed on (see [Tagged Power](../../tagged-power.md))
 - `inbound_tags`: Tags this battery can consume (charge from) — None means all tags
 
 ### Constraints
 
-#### 1. Energy Flow Constraints
+#### 1. Energy flow constraints
 
 Cumulative energy variables can only increase over time (prevents energy flowing backward):
 
@@ -66,7 +72,7 @@ This ensures energy flows are unidirectional (charging increases $E_{\text{in}}$
 
 **Shadow prices**: The `energy_in_flow` and `energy_out_flow` shadow prices represent the marginal value of relaxing these constraints. Non-zero values are rare in practice since batteries naturally flow energy in one direction at a time.
 
-#### 2. State of Charge Constraints
+#### 2. State of charge constraints
 
 Net energy must stay within capacity:
 
@@ -74,12 +80,21 @@ $$
 0 \leq E_{\text{in}}(t) - E_{\text{out}}(t) \leq C(t) \quad \forall t \in [1, T]
 $$
 
+Net energy stays within the min and max charge, or the slack carries the difference:
+
+$$
+E_{\min}(t) - s_{\min}(t) \leq E_{\text{in}}(t) - E_{\text{out}}(t) \leq E_{\max}(t) + s_{\max}(t) \quad \forall t \in [1, T]
+$$
+
+The slack is priced at the limit cost $c_{\text{limit}}$ for each hour it lasts (see [cost contribution](#cost-contribution)), far above any price difference, so the optimizer treats the min and max charge as hard limits.
+The slack exists so that a battery reported outside its limits, for example below its min charge after a long outage, still gives a feasible plan, one that returns it within its limits as quickly as possible.
+
 **Shadow prices**:
 
-- `soc_max`: Marginal value of additional storage capacity. Negative values indicate the battery is full and more capacity would reduce costs.
-- `soc_min`: Marginal value of deeper discharge. Positive values indicate the battery is empty and the ability to extract more energy would reduce costs.
+- `soc_max`: Marginal value of a higher max charge. Negative values indicate the battery is held at its max charge and more room would reduce costs.
+- `soc_min`: Marginal value of a lower min charge. Positive values indicate the battery is held at its min charge and the ability to extract more energy would reduce costs.
 
-#### 3. Power Balance Constraint
+#### 3. Power balance constraint
 
 Net battery power equals the power from network connections:
 
@@ -93,15 +108,21 @@ Where:
 - $P_{\text{charge}}(t) = \frac{E_{\text{in}}(t+1) - E_{\text{in}}(t)}{\Delta t}$ is the charging power (consumed)
 - $P_{\text{discharge}}(t) = \frac{E_{\text{out}}(t+1) - E_{\text{out}}(t)}{\Delta t}$ is the discharging power (produced)
 
-**Shadow price**: The `power_balance` shadow price represents the marginal value of power at the battery terminals.
+**Shadow price**: The `power_balance` shadow price represents the marginal value of energy at the battery element, which is the stored-energy side of any connection efficiency.
 
-#### 4. Tag Balance
+#### 4. Tag balance
 
 The Element base class creates per-tag power balance constraints for all elements with tagged connections.
 Discharge power is placed on `outbound_tags`; charge power draws from `inbound_tags`.
 See the [tagged power formulation](../../tagged-power.md#per-tag-balance) for details.
 
-### Cost Contribution
+### Cost contribution
+
+Energy outside the min and max charge costs the limit cost for each hour it stays there:
+
+$$
+\sum_{t=1}^{T} c_{\text{limit}}(t-1) \cdot \left(s_{\min}(t) + s_{\max}(t)\right) \cdot \Delta t_{t-1}
+$$
 
 The battery model can include an optional terminal salvage value.
 When configured, it credits the final stored energy at time $T$:
@@ -110,11 +131,11 @@ $$
 -v_{\text{salvage}} \cdot \left(E_{\text{in}}(T) - E_{\text{out}}(T)\right)
 $$
 
-Other costs (efficiency losses, degradation penalties, SOC pricing) are applied through [Connection](../connections/index.md) elements in the device adapter layer.
+Other costs (efficiency losses, degradation penalties) are applied through [Connection](../connections/index.md) elements in the device adapter layer.
 
-## Physical Interpretation
+## Physical interpretation
 
-### Cumulative Energy Tracking
+### Cumulative energy tracking
 
 The model tracks cumulative energy flows rather than absolute stored energy:
 
@@ -122,11 +143,11 @@ The model tracks cumulative energy flows rather than absolute stored energy:
 
 This approach:
 
-- Eliminates the need for slack variables
+- Keeps charging and discharging as separate, non-negative quantities
 - Uses only linear constraints (no binary variables required)
 - Enables efficient LP solving
 
-### Power Calculation
+### Power calculation
 
 Power is derived from energy changes:
 
@@ -137,7 +158,7 @@ P_{\text{discharge}}(t) &= \frac{E_{\text{out}}(t+1) - E_{\text{out}}(t)}{\Delta
 \end{align}
 $$
 
-### Energy Flow Example
+### Energy flow example
 
 Consider a 10 kWh battery section with initial charge of 4 kWh:
 
@@ -161,7 +182,7 @@ Consider a 10 kWh battery section with initial charge of 4 kWh:
 - Net energy = 3.0 kWh
 - $P_{\text{discharge}}(1) = (3.0 - 0.0) / 1.0 = 3.0$ kW
 
-### Power Balance Integration
+### Power balance integration
 
 The battery participates in network power balance through the connection power:
 
@@ -177,7 +198,7 @@ Where:
 The battery exposes separate produced (discharge) and consumed (charge) power for per-tag decomposition.
 See [Tagged Power](../../tagged-power.md) for how production and consumption are routed to specific tags.
 
-## Numerical Considerations
+## Numerical considerations
 
 ### Units
 
@@ -195,7 +216,7 @@ This keeps variables in similar numerical ranges (0.001 to 1000) which:
 
 See the [units documentation](../../../developer-guide/units.md) for detailed explanation.
 
-## Device Layer Integration
+## Device layer integration
 
 The single-section battery model is a building block for more complex battery behavior:
 
@@ -203,11 +224,11 @@ The single-section battery model is a building block for more complex battery be
 - **Efficiency losses**: Applied through Connection efficiency parameters
 - **Power limits**: Applied through Connection max_power constraints
 - **Cost penalties**: Applied through Connection price parameters
-- **SOC pricing incentives**: Applied through Connection SOC pricing segments
+- **Reserves and headroom**: Applied through [Buffer](../../device-layer/buffer.md) elements that read stored energy
 
 See the [Battery Device Layer documentation](../../device-layer/battery.md) for how these are composed.
 
-## Next Steps
+## Next steps
 
 <div class="grid cards" markdown>
 

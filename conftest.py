@@ -7,13 +7,17 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, tzinfo
 from importlib import import_module
+import logging
 from logging import config as logging_config_module
 from types import MappingProxyType
-from typing import Any
+from typing import Any  # noqa: TID251  # legacy Any usage; migrate to precise types
+from unittest.mock import Mock
 
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.translation import async_load_integrations
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -23,7 +27,10 @@ from custom_components.haeo.core.const import CONF_ADVANCED_MODE, CONF_ELEMENT_T
 from custom_components.haeo.flows import HUB_SECTION_ADVANCED, HUB_SECTION_COMMON
 
 # Enable custom component for testing
-pytest_plugins = ["pytest_homeassistant_custom_component"]
+pytest_plugins = [
+    "pytest_homeassistant_custom_component",
+    "custom_components.haeo.translations.tests.runtime_checks",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,9 +71,10 @@ class FakeEntityState:
 class FakeStateMachine:
     """State machine test double with deterministic lookups."""
 
-    def __init__(self, states: Mapping[str, FakeEntityState]) -> None:
-        """Initialize with preloaded states keyed by entity ID."""
+    def __init__(self, states: Mapping[str, FakeEntityState], time_zone: tzinfo = UTC) -> None:
+        """Initialize with preloaded states keyed by entity ID, read in a local time zone."""
         self._states = dict(states)
+        self.time_zone = time_zone
 
     def get(self, entity_id: str) -> FakeEntityState | None:
         """Return state for entity when present."""
@@ -91,6 +99,12 @@ def _load_flow_cases(cases: Iterable[dict[str, Any]], *, include_error: bool) ->
             )
         )
     return tuple(structured_cases)
+
+
+@pytest.fixture
+async def haeo_translations(hass: HomeAssistant) -> None:
+    """Load HAEO's translations, as Home Assistant does before setting up the integration."""
+    await async_load_integrations(hass, {DOMAIN})
 
 
 @pytest.fixture
@@ -129,6 +143,18 @@ def add_participant(
     )
     hass.config_entries.async_add_subentry(hub_entry, subentry)
     return subentry
+
+
+def added_entities(async_add_entities: Mock) -> list[Any]:
+    """Return every entity passed to a mocked add entities callback.
+
+    Every call must link its entities to a subentry, so they are removed along with it.
+    """
+    entities: list[Any] = []
+    for call in async_add_entities.call_args_list:
+        assert call.kwargs["config_subentry_id"] is not None
+        entities.extend(call.args[0])
+    return entities
 
 
 @pytest.fixture(scope="session")
@@ -191,6 +217,14 @@ def configure_logging() -> None:
 
     # Apply the logging configuration
     logging_config_module.dictConfig(logging_config)
+
+
+@pytest.fixture
+def haeo_caplog(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> pytest.LogCaptureFixture:
+    """Return caplog with HAEO's info logs, which otherwise go to the console only."""
+    monkeypatch.setattr(logging.getLogger("custom_components.haeo"), "propagate", True)
+    caplog.set_level(logging.INFO, logger="custom_components.haeo")
+    return caplog
 
 
 @pytest.fixture(autouse=True)

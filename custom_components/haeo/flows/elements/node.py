@@ -1,16 +1,19 @@
 """Node element configuration flows."""
 
-from typing import Any
+from typing import (
+    Any,  # noqa: TID251  # HA flow signatures upstream; voluptuous schema value types are heterogeneous by design
+    ClassVar,
+)
 
-from homeassistant.config_entries import ConfigSubentryFlow, SubentryFlowResult
+from homeassistant.config_entries import SubentryFlowResult
 from homeassistant.helpers.selector import BooleanSelector, BooleanSelectorConfig
 import voluptuous as vol
 
 from custom_components.haeo.core.const import CONF_ELEMENT_TYPE, CONF_NAME
 from custom_components.haeo.core.schema.elements.node import CONF_IS_SINK, CONF_IS_SOURCE, ELEMENT_TYPE, SECTION_ROLE
-from custom_components.haeo.flows.element_flow import ElementFlowMixin
-from custom_components.haeo.flows.field_schema import SectionDefinition, build_section_schema
-from custom_components.haeo.sections import build_common_fields
+from custom_components.haeo.flows.element_flow import ElementSubentryFlow
+from custom_components.haeo.flows.field_schema import SectionDefinition, as_mapping, as_str, build_section_schema
+from custom_components.haeo.flows.sections import build_common_fields
 
 # Suggested values for first setup (pure junction: no source or sink)
 _SUGGESTED_DEFAULTS = {
@@ -21,16 +24,23 @@ _SUGGESTED_DEFAULTS = {
 }
 
 
-class NodeSubentryFlowHandler(ElementFlowMixin, ConfigSubentryFlow):
-    """Handle node element configuration flows."""
+class NodeSubentryFlowHandler(ElementSubentryFlow):
+    """Handle node element configuration flows.
 
-    def _get_sections(self) -> tuple[SectionDefinition, ...]:
-        """Return sections for the configuration step."""
-        return (SectionDefinition(key=SECTION_ROLE, fields=(CONF_IS_SOURCE, CONF_IS_SINK), collapsed=True),)
+    A node's role flags are plain switches rather than inputs that can read an
+    entity, so its form has no choose selectors and it does not use the
+    sectioned flow.
+    """
+
+    element_type = ELEMENT_TYPE
+
+    sections: ClassVar[tuple[SectionDefinition, ...]] = (
+        SectionDefinition(key=SECTION_ROLE, fields=(CONF_IS_SOURCE, CONF_IS_SINK), collapsed=True),
+    )
 
     def _build_schema(self) -> vol.Schema:
         """Build the voluptuous schema for node configuration."""
-        sections = self._get_sections()
+        sections = self.sections
         field_entries: dict[str, dict[str, tuple[vol.Marker, Any]]] = {
             SECTION_ROLE: {
                 CONF_IS_SOURCE: (
@@ -66,16 +76,16 @@ class NodeSubentryFlowHandler(ElementFlowMixin, ConfigSubentryFlow):
         """Handle reconfiguring an existing node element."""
         return await self._async_step_user(user_input)
 
-    async def _async_step_user(self, user_input: dict[str, Any] | None) -> SubentryFlowResult:
+    async def _async_step_user(self, user_input: dict[str, object] | None) -> SubentryFlowResult:
         """Shared logic for user and reconfigure steps."""
         errors: dict[str, str] = {}
         subentry = self._get_subentry()
 
         if user_input is not None:
-            role_input = user_input.get(SECTION_ROLE, {})
-            name = user_input.get(CONF_NAME)
+            role_input = as_mapping(user_input.get(SECTION_ROLE))
+            name = as_str(user_input.get(CONF_NAME))
             if self._validate_name(name, errors):
-                config = {
+                config: dict[str, object] = {
                     CONF_ELEMENT_TYPE: ELEMENT_TYPE,
                     CONF_NAME: name,
                     SECTION_ROLE: {
@@ -83,14 +93,7 @@ class NodeSubentryFlowHandler(ElementFlowMixin, ConfigSubentryFlow):
                         CONF_IS_SINK: bool(role_input.get(CONF_IS_SINK, False)),
                     },
                 }
-                if subentry is not None:
-                    return self.async_update_and_abort(
-                        self._get_entry(),
-                        subentry,
-                        title=str(name),
-                        data=config,
-                    )
-                return self.async_create_entry(title=name, data=config)
+                return await self._async_save_entry(str(name), config)
 
         schema = self._build_schema()
         defaults = dict(subentry.data) if subentry else _SUGGESTED_DEFAULTS

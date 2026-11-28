@@ -2,18 +2,22 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
-from custom_components.haeo.core.adapters.output_utils import expect_output_data
+from custom_components.haeo.core.adapters.output_utils import (
+    connection_power,
+    expect_output_data,
+    power_limit_shadow_price,
+)
 from custom_components.haeo.core.const import ConnectivityLevel
 from custom_components.haeo.core.model import ModelElementConfig, ModelOutputName, ModelOutputValue
 from custom_components.haeo.core.model.const import OutputType
 from custom_components.haeo.core.model.element import ELEMENT_POWER_BALANCE
 from custom_components.haeo.core.model.elements import MODEL_ELEMENT_TYPE_CONNECTION, MODEL_ELEMENT_TYPE_NODE
-from custom_components.haeo.core.model.elements.connection import CONNECTION_POWER, CONNECTION_SEGMENTS
 from custom_components.haeo.core.model.output_data import OutputData
 from custom_components.haeo.core.schema import extract_connection_target
 from custom_components.haeo.core.schema.elements import ElementType
+from custom_components.haeo.core.schema.elements.buffer import BufferRole
 from custom_components.haeo.core.schema.elements.inverter import ELEMENT_TYPE, InverterConfigData
 from custom_components.haeo.core.schema.sections import (
     CONF_CONNECTION,
@@ -60,9 +64,18 @@ class InverterAdapter:
     element_type: str = ELEMENT_TYPE
     advanced: bool = False
     connectivity: ConnectivityLevel = ConnectivityLevel.ALWAYS
+    can_source: bool = False
+    can_sink: bool = False
+    switchboard: bool = False
+    device_names: frozenset[InverterDeviceName] = INVERTER_DEVICE_NAMES
+    buffer_roles: frozenset[BufferRole] = frozenset()
 
     def model_elements(self, config: InverterConfigData) -> list[ModelElementConfig]:
-        """Return model element parameters for Inverter configuration."""
+        """Return model element parameters for Inverter configuration.
+
+        Efficiency sits next to the DC bus and the power limit at the AC end,
+        where the inverter's rating applies, in both directions.
+        """
         return [
             {
                 "element_type": MODEL_ELEMENT_TYPE_NODE,
@@ -92,13 +105,13 @@ class InverterAdapter:
                 "source": extract_connection_target(config[CONF_CONNECTION]),
                 "target": config["name"],
                 "segments": {
-                    "efficiency": {
-                        "segment_type": "efficiency",
-                        "efficiency": config[SECTION_EFFICIENCY].get(CONF_EFFICIENCY_TARGET_SOURCE),
-                    },
                     "power_limit": {
                         "segment_type": "power_limit",
                         "max_power": config[SECTION_POWER_LIMITS].get(CONF_MAX_POWER_TARGET_SOURCE),
+                    },
+                    "efficiency": {
+                        "segment_type": "efficiency",
+                        "efficiency": config[SECTION_EFFICIENCY].get(CONF_EFFICIENCY_TARGET_SOURCE),
                     },
                 },
             },
@@ -108,14 +121,17 @@ class InverterAdapter:
         self,
         name: str,
         model_outputs: Mapping[str, Mapping[ModelOutputName, ModelOutputValue]],
-        **_kwargs: Any,
+        **_kwargs: object,
     ) -> Mapping[InverterDeviceName, Mapping[InverterOutputName, OutputData]]:
         """Map model outputs to inverter-specific output names."""
-        forward_conn = model_outputs[f"{name}:dc_to_ac"]
-        reverse_conn = model_outputs[f"{name}:ac_to_dc"]
+        forward_conn = model_outputs.get(f"{name}:dc_to_ac")
+        reverse_conn = model_outputs.get(f"{name}:ac_to_dc")
         dc_bus = model_outputs[name]
-        power_forward = expect_output_data(forward_conn[CONNECTION_POWER])
-        power_reverse = expect_output_data(reverse_conn[CONNECTION_POWER])
+        period_count = len(expect_output_data(dc_bus[ELEMENT_POWER_BALANCE]).values)
+        # Each connection reports power at its measured point, where its power limit
+        # applies: the AC side.
+        power_forward = connection_power(forward_conn, period_count)
+        power_reverse = connection_power(reverse_conn, period_count)
 
         inverter_outputs: dict[InverterOutputName, OutputData] = {}
 
@@ -127,14 +143,14 @@ class InverterAdapter:
         # Active inverter power (DC to AC - AC to DC)
         inverter_outputs[INVERTER_POWER_ACTIVE] = replace(
             power_forward,
-            values=[
+            values=tuple(
                 dc_to_ac - ac_to_dc
                 for dc_to_ac, ac_to_dc in zip(
                     power_forward.values,
                     power_reverse.values,
                     strict=True,
                 )
-            ],
+            ),
             direction=None,
             type=OutputType.POWER_FLOW,
         )
@@ -143,16 +159,15 @@ class InverterAdapter:
         inverter_outputs[INVERTER_DC_BUS_POWER_BALANCE] = expect_output_data(dc_bus[ELEMENT_POWER_BALANCE])
 
         # Shadow prices from power_limit segments on each connection
-        shadow_price_mappings: tuple[tuple[Mapping[ModelOutputName, ModelOutputValue], InverterOutputName], ...] = (
+        shadow_price_mappings: tuple[
+            tuple[Mapping[ModelOutputName, ModelOutputValue] | None, InverterOutputName],
+            ...,
+        ] = (
             (forward_conn, INVERTER_MAX_POWER_DC_TO_AC_PRICE),
             (reverse_conn, INVERTER_MAX_POWER_AC_TO_DC_PRICE),
         )
         for conn, output_name in shadow_price_mappings:
-            if (
-                isinstance(segments_output := conn.get(CONNECTION_SEGMENTS), Mapping)
-                and isinstance(power_limit_outputs := segments_output.get("power_limit"), Mapping)
-                and (shadow := expect_output_data(power_limit_outputs.get("power_limit"))) is not None
-            ):
+            if (shadow := power_limit_shadow_price(conn)) is not None:
                 inverter_outputs[output_name] = shadow
 
         return {INVERTER_DEVICE_INVERTER: inverter_outputs}

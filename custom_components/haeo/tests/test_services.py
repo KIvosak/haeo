@@ -5,35 +5,18 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from homeassistant.auth.models import User
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.loader import Manifest
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.haeo import HaeoRuntimeData, async_setup
 from custom_components.haeo.const import CONF_INTEGRATION_TYPE, DOMAIN, INTEGRATION_TYPE_HUB
-from custom_components.haeo.core.const import (
-    CONF_NAME,
-    CONF_TIER_1_COUNT,
-    CONF_TIER_1_DURATION,
-    CONF_TIER_2_COUNT,
-    CONF_TIER_2_DURATION,
-    CONF_TIER_3_COUNT,
-    CONF_TIER_3_DURATION,
-    CONF_TIER_4_COUNT,
-    CONF_TIER_4_DURATION,
-    DEFAULT_TIER_1_COUNT,
-    DEFAULT_TIER_1_DURATION,
-    DEFAULT_TIER_2_COUNT,
-    DEFAULT_TIER_2_DURATION,
-    DEFAULT_TIER_3_COUNT,
-    DEFAULT_TIER_3_DURATION,
-    DEFAULT_TIER_4_COUNT,
-    DEFAULT_TIER_4_DURATION,
-)
-from custom_components.haeo.diagnostics import DiagnosticsInfo, DiagnosticsResult, EnvironmentInfo
+from custom_components.haeo.core.const import CONF_NAME
+from custom_components.haeo.diagnostics import DIAGNOSTICS_SCHEMA_VERSION, DiagnosticsResult, EnvironmentInfo
 from custom_components.haeo.services import _format_manifest
 
 
@@ -45,14 +28,6 @@ def mock_hub_entry(hass: HomeAssistant) -> MockConfigEntry:
         data={
             CONF_INTEGRATION_TYPE: INTEGRATION_TYPE_HUB,
             CONF_NAME: "Test Network",
-            CONF_TIER_1_COUNT: DEFAULT_TIER_1_COUNT,
-            CONF_TIER_1_DURATION: DEFAULT_TIER_1_DURATION,
-            CONF_TIER_2_COUNT: DEFAULT_TIER_2_COUNT,
-            CONF_TIER_2_DURATION: DEFAULT_TIER_2_DURATION,
-            CONF_TIER_3_COUNT: DEFAULT_TIER_3_COUNT,
-            CONF_TIER_3_DURATION: DEFAULT_TIER_3_DURATION,
-            CONF_TIER_4_COUNT: DEFAULT_TIER_4_COUNT,
-            CONF_TIER_4_DURATION: DEFAULT_TIER_4_DURATION,
         },
         entry_id="test_hub_entry",
         title="Test HAEO Hub",
@@ -86,15 +61,19 @@ async def test_save_diagnostics_service_success(
     # Mock the diagnostics function
     mock_diagnostics = DiagnosticsResult(
         config={"participants": {}},
-        environment=EnvironmentInfo(ha_version="2024.1.0", haeo_version="0.0.0", timezone="UTC"),
-        inputs=[],
-        info=DiagnosticsInfo(
+        environment=EnvironmentInfo(
+            diagnostics_version=DIAGNOSTICS_SCHEMA_VERSION,
+            ha_version="2024.1.0",
+            haeo_version="0.0.0",
+            timezone="UTC",
+            currency="AUD",
             diagnostic_request_time="2024-01-01T00:00:00",
             diagnostic_target_time=None,
             optimization_start_time="2024-01-01T00:00:00",
             optimization_end_time="2024-01-01T00:00:01",
             horizon_start="2024-01-01T00:00:00",
         ),
+        inputs=[],
         outputs={},
         missing_entity_ids=(),
     )
@@ -143,6 +122,35 @@ async def test_save_diagnostics_service_success(
 
     # Verify the actual diagnostics data is in the "data" key
     assert saved_data["data"] == mock_diagnostics.to_dict()
+
+
+async def test_save_diagnostics_requires_admin(
+    hass: HomeAssistant,
+    mock_hub_entry: MockConfigEntry,
+    hass_read_only_user: User,
+    tmp_path: Path,
+) -> None:
+    """A user who is not an administrator cannot write diagnostics into the configuration directory."""
+    await async_setup(hass, {})
+    mock_hub_entry._async_set_state(hass, ConfigEntryState.LOADED, None)
+    hass.config.config_dir = str(tmp_path)
+
+    collect = AsyncMock()
+
+    with (
+        patch("custom_components.haeo.diagnostics.collect_diagnostics", collect),
+        pytest.raises(Unauthorized),
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            "save_diagnostics",
+            {"config_entry": mock_hub_entry.entry_id},
+            blocking=True,
+            context=Context(user_id=hass_read_only_user.id),
+        )
+
+    collect.assert_not_awaited()
+    assert not (tmp_path / "haeo").exists()
 
 
 @pytest.mark.parametrize(
@@ -218,12 +226,22 @@ def test_format_manifest_no_codeowners() -> None:
     assert "codeowners" not in result or result.get("codeowners") == manifest.get("codeowners")
 
 
+@pytest.mark.parametrize(
+    ("time", "file_date"),
+    [
+        pytest.param(datetime(2026, 1, 20, 14, 32, 3, tzinfo=UTC), "2026-01-20", id="with_zone"),
+        pytest.param("2026-01-21 01:32:03", "2026-01-21", id="naive_in_ha_zone"),
+    ],
+)
 async def test_save_diagnostics_with_historical_time(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
     tmp_path: Path,
+    time: datetime | str,
+    file_date: str,
 ) -> None:
-    """Test save_diagnostics service with historical time passes target_time to collector."""
+    """A historical time reaches the collector as that moment, with a time without a zone read in Home Assistant's."""
+    await hass.config.async_set_time_zone("Australia/Sydney")
     # Set up the service - need to register recorder component first
     hass.config.components.add("recorder")
     await async_setup(hass, {})
@@ -239,15 +257,19 @@ async def test_save_diagnostics_with_historical_time(
 
     mock_diagnostics = DiagnosticsResult(
         config={"participants": {}},
-        environment=EnvironmentInfo(ha_version="2024.1.0", haeo_version="0.0.0", timezone="UTC"),
-        inputs=[{"entity_id": "sensor.test"}],
-        info=DiagnosticsInfo(
+        environment=EnvironmentInfo(
+            diagnostics_version=DIAGNOSTICS_SCHEMA_VERSION,
+            ha_version="2024.1.0",
+            haeo_version="0.0.0",
+            timezone="UTC",
+            currency="AUD",
             diagnostic_request_time="2024-01-01T00:00:00",
             diagnostic_target_time="2026-01-20T14:32:03+00:00",
             optimization_start_time="2024-01-01T00:00:00",
             optimization_end_time="2024-01-01T00:00:01",
             horizon_start="2024-01-01T00:00:00",
         ),
+        inputs=[{"entity_id": "sensor.test"}],
         outputs=None,
         missing_entity_ids=(),
     )
@@ -262,53 +284,37 @@ async def test_save_diagnostics_with_historical_time(
             "save_diagnostics",
             {
                 "config_entry": mock_hub_entry.entry_id,
-                "time": target_timestamp,
+                "time": time,
             },
             blocking=True,
         )
 
-    # Verify collect_diagnostics was called with as_of=target_timestamp
     mock_collect.assert_called_once()
-    call_args = mock_collect.call_args
-    assert call_args.kwargs["target_time"] == target_timestamp
+    assert mock_collect.call_args.kwargs["target_time"] == target_timestamp
 
-    # Verify file was created with the historical timestamp in filename
+    # The filename uses the historical time as given
     files = list(tmp_path.glob("haeo/diagnostics/diagnostics_*.json"))
     assert len(files) == 1
-    # Filename should use the historical timestamp
-    assert "2026-01-20" in files[0].name
+    assert file_date in files[0].name
 
 
-@pytest.mark.parametrize(
-    ("recorder_loaded", "expect_time"),
-    [
-        pytest.param(True, True, id="recorder_loaded"),
-        pytest.param(False, False, id="recorder_missing"),
-    ],
-)
-async def test_save_diagnostics_schema_time_field(
+async def test_save_diagnostics_time_without_recorder_raises_error(
     hass: HomeAssistant,
-    recorder_loaded: bool,
-    expect_time: bool,
+    mock_hub_entry: MockConfigEntry,
 ) -> None:
-    """save_diagnostics exposes time only when recorder is loaded."""
-    if recorder_loaded:
-        hass.config.components.add("recorder")
-
+    """A historical time needs the recorder, so without it the action explains why it cannot run."""
     await async_setup(hass, {})
+    mock_hub_entry._async_set_state(hass, ConfigEntryState.LOADED, None)
 
-    service = hass.services._services.get(DOMAIN, {}).get("save_diagnostics")
-    assert service is not None
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await hass.services.async_call(
+            DOMAIN,
+            "save_diagnostics",
+            {"config_entry": mock_hub_entry.entry_id, "time": "2026-01-20T14:32:03+00:00"},
+            blocking=True,
+        )
 
-    schema = service.schema
-    assert schema is not None
-
-    if expect_time:
-        schema({"config_entry": "test_entry", "time": "2026-01-20T14:32:03+00:00"})
-    else:
-        result = schema({"config_entry": "test_entry"})
-        assert "config_entry" in result
-        assert "time" not in result
+    assert exc_info.value.translation_key == "recorder_not_loaded"
 
 
 async def test_save_diagnostics_historical_missing_entities_raises_error(
@@ -330,18 +336,21 @@ async def test_save_diagnostics_historical_missing_entities_raises_error(
 
     target_timestamp = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
 
-    # Mock diagnostics with missing entities
     mock_diagnostics = DiagnosticsResult(
         config={"participants": {}},
-        environment=EnvironmentInfo(ha_version="2024.1.0", haeo_version="0.0.0", timezone="UTC"),
-        inputs=[],
-        info=DiagnosticsInfo(
+        environment=EnvironmentInfo(
+            diagnostics_version=DIAGNOSTICS_SCHEMA_VERSION,
+            ha_version="2024.1.0",
+            haeo_version="0.0.0",
+            timezone="UTC",
+            currency="AUD",
             diagnostic_request_time="2024-01-01T00:00:00",
             diagnostic_target_time="2026-01-20T14:32:03+00:00",
             optimization_start_time="2024-01-01T00:00:00",
             optimization_end_time="2024-01-01T00:00:01",
             horizon_start="2024-01-01T00:00:00",
         ),
+        inputs=[],
         outputs=None,
         missing_entity_ids=("sensor.battery_soc", "sensor.grid_price"),
     )
@@ -376,35 +385,38 @@ async def test_save_diagnostics_historical_missing_entities_raises_error(
 # ===== Tests for the optimize service =====
 
 
+@pytest.mark.parametrize(
+    ("immediate", "expected"),
+    [
+        pytest.param(None, True, id="immediate_by_default"),
+        pytest.param(True, True, id="immediate"),
+        pytest.param(False, False, id="after_the_debounce_window"),
+    ],
+)
 async def test_optimize_service_success(
     hass: HomeAssistant,
     mock_hub_entry: MockConfigEntry,
+    immediate: bool | None,
+    expected: bool,
 ) -> None:
-    """Test optimize service runs optimization successfully."""
+    """The optimize service optimizes at once, or through the debounce window when not immediate."""
     await async_setup(hass, {})
 
     # Mock the entry state as loaded
     mock_hub_entry._async_set_state(hass, ConfigEntryState.LOADED, None)
 
-    # Create a mock coordinator
     mock_coordinator = AsyncMock()
-    mock_coordinator.async_run_optimization = AsyncMock()
-
     mock_hub_entry.runtime_data = HaeoRuntimeData(
         coordinator=mock_coordinator,
         horizon_manager=Mock(),
     )
 
-    # Call the service
-    await hass.services.async_call(
-        DOMAIN,
-        "optimize",
-        {"config_entry": mock_hub_entry.entry_id},
-        blocking=True,
-    )
+    data: dict[str, object] = {"config_entry": mock_hub_entry.entry_id}
+    if immediate is not None:
+        data["immediate"] = immediate
+    await hass.services.async_call(DOMAIN, "optimize", data, blocking=True)
 
-    # Verify optimization was triggered
-    mock_coordinator.async_run_optimization.assert_called_once()
+    mock_coordinator.async_run_optimization.assert_awaited_once_with(immediate=expected)
 
 
 @pytest.mark.parametrize(

@@ -3,10 +3,6 @@
 Solar panels that generate electricity.
 HAEO optimizes how generated power flows through your energy network.
 
-!!! note "Connection endpoints"
-
-    Solar elements appear in connection selectors only when Advanced Mode is enabled on your hub.
-
 ## Configuration
 
 | Field                           | Type                                     | Required | Default | Description                                                     |
@@ -14,6 +10,8 @@ HAEO optimizes how generated power flows through your energy network.
 | **[Name](#name)**               | String                                   | Yes      | -       | Unique identifier for this solar system                         |
 | **[Forecast](#forecast)**       | [sensor(s)](../forecasts-and-sensors.md) | Yes      | -       | Solar generation forecast sensor(s) providing power output (kW) |
 | **[Curtailment](#curtailment)** | Boolean                                  | No       | true    | Allow optimizer to reduce generation below forecast             |
+
+See [Where values are measured](../measurement-points.md) for the convention HAEO uses for where limits, prices, and reported power apply.
 
 ## Name
 
@@ -44,6 +42,8 @@ See the [Forecasts and Sensors guide](../forecasts-and-sensors.md) for details o
 ## Curtailment
 
 Allow HAEO to reduce generation below the forecast level.
+To switch it from Home Assistant, choose an entity such as a binary sensor or input boolean.
+For a sensor that reports words, HAEO asks which of its states mean on and which mean off.
 
 **Default**: Enabled (HAEO can curtail generation when beneficial)
 
@@ -60,9 +60,9 @@ Allow HAEO to reduce generation below the forecast level.
 - Inverter must support active power limiting
 - Control mechanism must be implemented separately (HAEO only optimizes)
 
-## Configuration Examples
+## Configuration examples
 
-### Basic Configuration
+### Basic configuration
 
 Single solar array with forecast:
 
@@ -72,7 +72,7 @@ Single solar array with forecast:
 | **Forecast**    | sensor.solcast_pv_forecast |
 | **Curtailment** | false                      |
 
-### Multiple Arrays
+### Multiple arrays
 
 Combine multiple solar arrays or forecast sources:
 
@@ -82,10 +82,11 @@ Combine multiple solar arrays or forecast sources:
 | **Forecast**    | sensor.east_array_forecast, sensor.west_array_forecast |
 | **Curtailment** | true                                                   |
 
-### Input Entities
+### Input entities
 
-Each configuration field creates a corresponding input entity in Home Assistant.
+Each field you configure creates an input entity on the solar device.
 Input entities appear as Number or Switch entities with the `config` entity category.
+Their IDs combine the solar element's name with the entity's name, so an element named "Solar" has `number.solar_forecast`.
 
 | Input                       | Unit | Description                                    |
 | --------------------------- | ---- | ---------------------------------------------- |
@@ -93,18 +94,18 @@ Input entities appear as Number or Switch entities with the `config` entity cate
 | `switch.{name}_curtailment` | -    | Whether curtailment is permitted               |
 
 Input entities include a `forecast` attribute showing values for each optimization period.
-See the [Input Entities developer guide](../../developer-guide/inputs.md) for details on input entity behavior.
+See [How data updates work](../data-updates.md) for how input entities receive their values.
 
-## Sensors Created
+## Sensors created
 
-### Sensor Summary
+### Sensor summary
 
 A Solar element creates 1 device in Home Assistant with the following sensors.
 
-| Sensor                                            | Unit  | Description                             |
-| ------------------------------------------------- | ----- | --------------------------------------- |
-| [`sensor.{name}_power`](#power)                   | kW    | Actual power generated                  |
-| [`sensor.{name}_forecast_limit`](#forecast-limit) | \$/kW | Value of additional generation capacity |
+| Sensor                                                                      | Unit   | Description                             |
+| --------------------------------------------------------------------------- | ------ | --------------------------------------- |
+| [`sensor.{name}_power`](#power)                                             | kW     | Actual power generated                  |
+| [`sensor.{name}_forecast_limit_shadow_price`](#forecast-limit-shadow-price) | \$/kWh | Value of additional generation capacity |
 
 All sensors include a `forecast` attribute containing future optimized values for upcoming periods.
 
@@ -118,7 +119,7 @@ When curtailment is enabled, this may be less than the forecast if the optimizer
 
 **Example**: A value of 4.2 kW means the solar array is producing 4.2 kW at this time period.
 
-### Forecast Limit
+### Forecast limit shadow price
 
 The marginal value of additional generation capacity.
 See the [Shadow Prices modeling guide](../../modeling/shadow-prices.md) for general shadow price concepts.
@@ -141,9 +142,9 @@ It indicates whether more solar generation would be beneficial or detrimental.
 
 ## Troubleshooting
 
-### Sensor Not Found
+### Sensor not found
 
-**Problem**: Error "Sensors not found or unavailable"
+**Problem**: Error "Input … has no reading from …", or an input entity shows as unavailable
 
 **Solutions**:
 
@@ -151,7 +152,7 @@ It indicates whether more solar generation would be beneficial or detrimental.
 - Check sensor is available (not "unavailable" or "unknown")
 - Ensure solar forecast integration is configured correctly
 
-### Incorrect Generation Values
+### Incorrect generation values
 
 **Problem**: Generation values don't match expectations
 
@@ -162,7 +163,7 @@ It indicates whether more solar generation would be beneficial or detrimental.
 - Forecast integration is providing realistic data
 - System size configured correctly in forecast integration
 
-### No Generation in Optimization
+### No generation in optimization
 
 **Problem**: Optimization shows zero solar generation
 
@@ -178,7 +179,7 @@ It indicates whether more solar generation would be beneficial or detrimental.
 - Verify forecast covers daytime hours
 - Review HAEO logs for format detection warnings
 
-## Next Steps
+## Next steps
 
 <div class="grid cards" markdown>
 
@@ -188,7 +189,7 @@ It indicates whether more solar generation would be beneficial or detrimental.
 
     Learn how to connect your solar to other elements using connections.
 
-    [:material-arrow-right: Connections guide](connections.md)
+    [:material-arrow-right: Connections guide](connection.md)
 
 - :material-chart-line:{ .lg .middle } **Understand sensor loading**
 

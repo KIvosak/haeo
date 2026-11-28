@@ -1,159 +1,154 @@
-# Understanding Optimization Results
+# Understanding optimization results
 
 This guide explains how to interpret HAEO's optimization results and use them effectively.
 
-## Optimization Sensors
+## Optimization sensors
 
-HAEO creates three main network sensors:
+HAEO creates three main sensors on the **Optimizer** device:
 
-### Optimization Cost
+### Cost
 
-**Entity ID**: `sensor.{network_name}_optimization_cost`
+**Entity ID**: `sensor.optimizer_cost`
 
 Total cost over the optimization horizon in dollars.
 
 - **Lower is better**: HAEO minimizes this value
-- **Includes**: Grid import/export costs, virtual incentive costs for battery/solar usage, connection transfer costs
+- **Includes**: Grid import/export costs, buffer shortfall costs, connection transfer costs
 - **Unit**: \$ (or your configured currency)
 
-!!! info "Virtual Costs"
+!!! info "Equally cheap plans"
 
-    The optimization cost includes small virtual costs to guide decision-making:
+    When several plans cost exactly the same, HAEO picks the one that moves energy earlier.
+    This choice never changes the cost it reports.
+    [How the optimization works](../modeling/index.md#secondary-objective-time-preference) explains the tie-break.
 
-    - Battery discharge: Encourages using stored energy at optimal times
-    - Solar generation: Encourages self-consumption over export when economically similar
-    - Undercharge/overcharge: Penalty costs for operating outside normal SOC range
+### Status
 
-    These virtual costs ensure stable optimization behavior but don't represent actual utility charges.
-    Your real electricity bill depends primarily on grid import/export and your configured prices.
+**Entity ID**: `sensor.optimizer_status`
 
-### Optimization Status
+State of the latest optimization, as Home Assistant shows it, with the state value automations compare against:
 
-**Entity ID**: `sensor.{network_name}_optimization_status`
+- **Succeeded** (`success`): The latest optimization completed successfully
+- **Degraded** (`degraded`): The latest optimization completed, but planned with the last reading of a sensor that has stopped reporting for longer than the hub's [sensor gap tolerance](configuration.md#editing-hub-settings)
+- **Failed** (`failed`): The latest optimization failed, for example because inputs are unavailable or the problem is infeasible
+- **Pending** (`pending`): No optimization has finished since HAEO started
 
-Current optimization state:
+This sensor exists from the moment the hub loads and stays available when an optimization fails.
+When the status is **Failed**, its `error` attribute holds the error message, and the other output sensors are unavailable until an optimization succeeds.
+Its `last_run` attribute is the time the latest successful optimization finished.
 
-- `success`: Optimization completed successfully
-- `failed`: Optimization failed (infeasible constraints, solver error, or timeout)
-- `pending`: Optimization is currently running or has not started yet
+Some failures, such as an input with no reading or a plan that cannot meet every constraint, raise their own repair issue under **Settings** → **System** → **Repairs** that names the cause.
+A degraded optimization also raises one, naming the sensors HAEO is planning on old readings of, and both clear once the sensors report again.
+If optimizations keep failing for any other reason for five minutes, HAEO raises an "Optimization failed" repair issue with the error message.
+That issue clears on the next successful optimization.
 
-When status is `failed`, check the Home Assistant logs for detailed error messages explaining the cause.
+### Duration
 
-### Optimization Duration
-
-**Entity ID**: `sensor.{network_name}_optimization_duration`
+**Entity ID**: `sensor.optimizer_duration`
 
 Time taken to solve the optimization in seconds.
-If this value climbs higher than you expect, adjust the interval tiers, simplify the network, or try another solver.
-Review the [custom tier guidance](configuration.md#custom-tiers) before changing that value.
+If this value climbs higher than you expect, choose a shorter [planning horizon](configuration.md#planning-horizon) or simplify the network.
 
-## Element Sensors
+### Forecast horizon
+
+**Entity ID**: `sensor.optimizer_forecast_horizon`
+
+The period boundaries HAEO currently plans over.
+Its state is the start of the current period, and its `forecast` attribute lists the time of every period boundary in the horizon.
+It also reports `period_count`, the number of periods, and `smallest_period_seconds`, the length of the shortest period.
+
+Another hub can use this sensor as its [forecast sensor horizon](configuration.md#planning-horizon) to plan on the same periods.
+
+### Auto optimize
+
+**Entity ID**: `switch.optimizer_auto_optimize`
+
+Turns automatic optimization on or off.
+It is on by default and keeps its state across restarts.
+
+While it is off, HAEO stops advancing the horizon and does not optimize when inputs change.
+Run an optimization yourself with the `haeo.optimize` action, for example from an automation.
+Turning it back on resumes automatic optimization.
+
+## Element sensors
 
 Each configured element creates optimization result sensors.
 The specific sensors depend on the element type—see each element's documentation for complete details on their outputs.
 
-### Sensor Structure
+### Sensor structure
 
 All HAEO sensors follow a consistent structure:
 
-**Current state**: The sensor's state shows the optimal value for the current time step.
+**Current state**: For most sensors, the state shows the optimal value for the current period.
+Sensors that summarize the plan, such as a grid's import cost or a load's horizon and next 24 hours totals, show the total instead.
+Each element's page says which of its sensors are totals.
 
 **Forecast attributes**: Each sensor includes a `forecast` attribute containing future timestamped values across your optimization horizon.
 
-## Shadow Price Sensors
+## Shadow price sensors
 
 Shadow price sensors publish the marginal value of key constraints over the optimization horizon.
 They translate physical limits into dollar-per-kilowatt-hour signals that explain the optimizer's dispatch choices.
 
 Available sensors include:
 
-- **Nodes**: `sensor.{node_name}_shadow_price_node_balance` reports the local spot price for energy at each node.
-- **Batteries**: `sensor.{battery_name}_shadow_price_energy_balance`, `sensor.{battery_name}_shadow_price_soc_min`, `sensor.{battery_name}_shadow_price_soc_max`, `sensor.{battery_name}_shadow_price_power_consumption_max`, and `sensor.{battery_name}_shadow_price_power_production_max` quantify the value of stored energy, SOC bounds, and charge/discharge headroom.
-- **Grid**: `sensor.{grid_name}_shadow_price_power_import_max` and `sensor.{grid_name}_shadow_price_power_export_max` indicate when import or export limits restrict the optimization.
-- **Other controllable elements**: `sensor.{entity_name}_shadow_price_power_consumption_max` and `sensor.{entity_name}_shadow_price_power_production_max` appear for any device that enforces variable power caps.
-- **Connections**: `sensor.{connection_name}_shadow_price_power_flow_min` and `sensor.{connection_name}_shadow_price_power_flow_max` tell you when minimum or maximum flow limits block energy transfers between elements.
-- **Solar**: `sensor.{pv_name}_shadow_price_forecast_limit` shows when extra solar output would reduce total cost.
+Their names end in "shadow price", so their entity IDs end in `_shadow_price`.
+For example, `sensor.{name}_power_balance_shadow_price` reports the local price of energy where power meets, and `sensor.{name}_max_import_power_shadow_price` on a grid shows when its import limit restricts the plan.
+Each element's page lists the shadow prices it creates.
+
+All shadow-price sensors are reported in `$/kWh` so they sit on the same axis as tariffs and other energy-priced quantities.
 
 Each shadow price sensor mirrors the standard forecast attribute layout so you can inspect future periods in dashboards and automations.
 Review [Shadow Prices](../modeling/shadow-prices.md) for detailed interpretation guidance.
 
-### Understanding Forecast Attributes
+### Understanding forecast attributes
 
 All sensors include forecast attributes with future values:
 
 ```yaml
 attributes:
   forecast:
-    '2025-10-11T12:00:00+00:00': 1.23
-    '2025-10-11T12:05:00+00:00': 1.17
-    '2025-10-11T12:10:00+00:00': 1.34
+    - time: '2025-10-11T12:00:00+00:00'
+      value: 1.23
+    - time: '2025-10-11T12:05:00+00:00'
+      value: 1.17
+    - time: '2025-10-11T12:10:00+00:00'
+      value: 1.34
     # ... more timestamped values
 ```
 
 Use these in automations or dashboards to visualize the optimal schedule.
 
-## Using Results in Automations
+## Using results in automations
 
-### Example: Control Battery Based on Optimization
+Each new plan updates these sensors, so automations can follow it as it changes.
+[Automating your hardware](automations.md) explains how to turn the battery and grid plans into modes and limits for your inverter.
 
-```yaml
-automation:
-  - alias: Follow HAEO Battery Charge Schedule
-    trigger:
-      - platform: state
-        entity_id: sensor.main_battery_power_charge
-    condition:
-      - condition: template
-        value_template: "{{ states('sensor.main_battery_power_charge') | float > 0
-          }}"
-    action:
-      - service: battery.set_charge_power
-        data:
-          power: "{{ states('sensor.main_battery_power_charge') | float }}"
+## Performance considerations
 
-  - alias: Follow HAEO Battery Discharge Schedule
-    trigger:
-      - platform: state
-        entity_id: sensor.main_battery_power_discharge
-    condition:
-      - condition: template
-        value_template: "{{ states('sensor.main_battery_power_discharge') | float
-          > 0 }}"
-    action:
-      - service: battery.set_discharge_power
-        data:
-          power: "{{ states('sensor.main_battery_power_discharge') | float }}"
-```
-
-**Note**: Battery elements create separate sensors for charging (`power_charge`) and discharging (`power_discharge`).
-See the [battery documentation](elements/battery.md) for complete details.
-
-## Performance Considerations
-
-### Optimization Duration
+### Optimization duration
 
 Monitor the optimization duration sensor to keep solve times reasonable (typically under 10 seconds).
 
 If optimization takes too long:
 
-1. **Adjust interval tiers**: Reduce tier 4 count or increase tier durations for faster solving (see [custom tier guidance](configuration.md#custom-tiers))
-2. **Increase tier durations**: Fewer time steps reduce problem size
-3. **Simplify network**: Remove unnecessary elements or connections
-4. **Check configuration**: Verify all sensors are available and providing valid data
+1. **Shorten the horizon**: Choose a shorter [planning horizon](configuration.md#planning-horizon) preset, or a forecast sensor with fewer periods
+2. **Simplify network**: Remove unnecessary elements or connections
+3. **Check configuration**: Verify all sensors are available and providing valid data
 
-### Update Frequency
+### Update frequency
 
 HAEO re-optimizes periodically. Balance:
 
 - **More frequent**: Better response to changes, higher CPU usage
 - **Less frequent**: Lower CPU usage, may miss price changes
 
-## Interpreting Cost
+## Interpreting cost
 
 The optimization cost represents the total forecasted cost over the full horizon, not just the immediate step.
 Track changes in this value when you adjust configuration parameters to confirm the optimiser is producing the expected behaviour.
 
-## Next Steps
+## Next steps
 
 Explore these guides to act on the optimization outputs.
 
@@ -173,7 +168,7 @@ Explore these guides to act on the optimization outputs.
 
     Turn recommended power schedules into actionable automations.
 
-    [:material-arrow-right: Automation patterns](automations.md)
+    [:material-arrow-right: Automating your hardware](automations.md)
 
 - :material-sync:{ .lg .middle } **Monitor data updates**
 

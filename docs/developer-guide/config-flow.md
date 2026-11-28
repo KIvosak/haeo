@@ -1,217 +1,161 @@
-# Configuration Flow Development
+# Configuration flow development
 
 Guide to HAEO's ConfigSubentry-based configuration flow implementation.
 
 ## Overview
 
-HAEO uses Home Assistant's **ConfigSubentry architecture** where each element is managed as a subentry:
+HAEO uses Home Assistant's **ConfigSubentry architecture**, where each element is a subentry of a hub entry:
 
-1. **Hub flow** (in `custom_components/haeo/flows/hub.py`): Creates the main hub entry and base subentries
-2. **Element flows** (in `custom_components/haeo/flows/elements/<element>.py`): Create element ConfigSubentries using `ConfigSubentryFlow`
-3. **Network subentry**: Automatically created representing the optimization network itself
+1. **Hub flow** ([`flows/hub.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/hub.py)): Creates the hub entry with its network and switchboard subentries
+2. **Element flows** ([`flows/elements/`](https://github.com/hass-energy/haeo/tree/main/custom_components/haeo/flows/elements)): One `ConfigSubentryFlow` per element type, each creating and reconfiguring that type's subentries
+3. **Options flow** ([`flows/options.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/options.py)): Edits the hub settings
 
 This architecture follows Home Assistant's native [subentry pattern](https://developers.home-assistant.io/docs/config_entries_config_flow_handler/).
-Elements appear as subentries under the main hub in the UI with proper parent-child management.
+Elements appear as subentries under the hub in the UI, and their devices are linked to the hub through `config_subentry_id`.
 
 For general information on config flows, see the [Home Assistant Config Flow documentation](https://developers.home-assistant.io/docs/config_entries_config_flow_handler/) and [Data Entry Flow](https://developers.home-assistant.io/docs/data_entry_flow_index/).
-
-### Architecture Benefits
-
-- Native Home Assistant subentry UI integration
-- Automatic parent-child relationship management
-- Independent configuration of each element
-- Proper device registry association via `config_subentry_id`
-- Easy addition/removal through native UI
-- No manual `parent_entry_id` tracking required
 
 ## Architecture
 
 ```mermaid
 graph TD
-    A[Add Integration] --> B{Entry Type?}
-    B -->|First Time| C[Hub Flow]
-    B -->|Hub Exists| D[Element Type Selection]
-    C --> E[Optimization Settings]
-    E --> F[Create Hub Entry]
-    D --> G{Element Type}
-    G -->|Battery| H[Battery Flow]
-    G -->|Grid| I[Grid Flow]
-    G -->|PV| J[PV Flow]
-    G -->|Load| K[Load Flow]
-    H --> L[Select Parent Hub]
-    I --> L
-    J --> L
-    K --> L
-    L --> M[Configure Element]
-    M --> N[Create Subentry]
+    A[Add Integration] --> B[Hub flow]
+    B --> C[Create hub entry]
+    C --> D[Network subentry]
+    C --> E[Switchboard junction subentry]
+    F[Add element on the hub page] --> G[Element subentry flow for the chosen type]
+    G --> H[Configure element]
+    H --> I{On/off inputs read word states?}
+    I -->|Yes| J[States step]
+    I -->|No| K[Create or update subentry]
+    J --> K
 ```
 
-## Hub Flow
+The hub offers one subentry type per element type registered in `ELEMENT_TYPES`.
+`HubConfigFlow.async_get_supported_subentry_types()` hides the types whose adapter is marked `advanced` unless the hub has **Expose raw model elements** enabled.
 
-The hub flow creates the main integration entry that acts as a parent for element subentries and hosts the optimization coordinator.
+## Hub flow
+
+The hub flow creates the main integration entry that acts as the parent of element subentries and hosts the optimization coordinator.
 
 ### Hub entry structure
 
-Hub entries are identified by the presence of `integration_type: "hub"` in their data.
-Optimization settings are stored in `data` under section keys, not in `options`.
+Hub entries are identified by `integration_type: "hub"` in their data.
+Hub settings are stored in `data` under section keys, not in `options`.
+This is the shape after the options flow has saved every setting; the hub flow itself stores only the name, horizon, debounce window, input hold, and advanced mode.
 
 ```python
 {
-    "entry_id": "abc123...",
-    "domain": "haeo",
-    "title": "Home Energy System",
-    "data": {
-        "integration_type": "hub",  # Marker to identify hub entries
-        "common": {
-            "name": "Home Energy System",
-            "horizon_preset": "custom",
-        },
-        "tiers": {
-            "tier_1_count": 5,
-            "tier_1_duration": 1,
-            "tier_2_count": 11,
-            "tier_2_duration": 5,
-            "tier_3_count": 46,
-            "tier_3_duration": 30,
-            "tier_4_count": 48,
-            "tier_4_duration": 60,
-        },
-        "advanced": {
-            "advanced_mode": False,
-            "debounce_seconds": 30,
-        },
-        "record_forecasts": False,
+    "integration_type": "hub",
+    "common": {
+        "name": "Home Energy System",
+        "horizon": {"type": "preset", "value": "5_days"},
     },
+    "advanced": {
+        "debounce_seconds": 30,
+        "input_hold_seconds": 60,
+        "advanced_mode": False,
+        "relax_infeasible": False,
+    },
+    "record_forecasts": False,
 }
 ```
 
-Optimization settings are stored in `data` (user-editable), alongside the hub marker.
-The hub flow implementation is in `custom_components/haeo/flows/hub.py`.
-The form uses sectioned schemas (`common`, `advanced`) and an optional `custom_tiers` step when users select a custom planning horizon.
+The form uses sectioned schemas (`common`, `advanced`) built in [`flows/__init__.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/__init__.py).
+The planning horizon field is a `ChooseSelector` between a preset and a forecast sensor, built in [`flows/horizon.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/horizon.py).
+The stored `horizon` is either a preset value as shown above or an entity value such as `{"type": "entity", "value": ["sensor.planning_horizon"]}`.
+The hub and options flows both validate a forecast sensor with `validate_horizon()` before saving it.
 
 ### Key implementation points
 
-- Hub flow uses a standard config flow pattern with a user step and optional custom tiers step
+- Hub flow uses a standard config flow pattern with a single user step
 - Prevents duplicate hub names by checking existing entries
-- Stores optimization settings in `data` sections so options flow can update them in-place
-- Hub marker in `data` allows coordinator to identify hub entries
+- Creates the network subentry, which holds the optimization sensors, and the switchboard junction that other elements connect to
+- Stores settings in `data` sections so the options flow can update them in place
 
-## Element Flows
+## Element flows
 
-Element subentries are created through separate config flows, one per element type.
-All element flows inherit from a common base class that handles parent hub selection and entry creation.
+Each element type has its own subentry flow class in `flows/elements/<element_type>.py`.
+`get_element_flow_classes()` in [`flows/__init__.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/__init__.py) maps each `ElementType` to its flow class.
 
 ### Element entry structure
 
-Element entries are stored as subentries under the hub.
-Element configuration is sectioned, with optional sections only present when configured.
+Element configuration is stored in the subentry's `data`.
+The name and connection sit at the top level, and the inputs are grouped into the sections the element's schema declares.
+Each input holds a schema value as described in [Schema vs data mode](#schema-vs-data-mode).
 
 ```python
 {
-    "entry_id": "def456...",
-    "domain": "haeo",
-    "title": "Home Battery",
-    "data": {
-        "element_type": "battery",
-        "common": {
-            "name": "Home Battery",
-            "connection": "Main Bus",
-        },
-        "storage": {
-            "capacity": 13.5,
-            "initial_charge_percentage": 50.0,
-        },
-        "limits": {
-            "min_charge_percentage": 10.0,
-            "max_charge_percentage": 90.0,
-        },
-        "power_limits": {
-            "max_power_source_target": 5.0,
-            "max_power_target_source": 5.0,
-        },
-        "pricing": {
-            "price_source_target": 0.02,
-            "price_target_source": 0.01,
-        },
-        "efficiency": {
-            "efficiency_source_target": 95.0,
-            "efficiency_target_source": 95.0,
-        },
-        "partitioning": {
-            "configure_partitions": True,
-        },
-        "undercharge": {
-            "percentage": 5.0,
-            "cost": 1.5,
-        },
-        "overcharge": {
-            "percentage": 95.0,
-            "cost": 1.0,
-        },
+    "element_type": "grid",
+    "name": "Grid",
+    "connection": {"type": "connection_target", "value": "Switchboard"},
+    "pricing": {
+        "price_source_target": {"type": "entity", "value": ["sensor.import_price"]},
+        "price_target_source": {"type": "constant", "value": 0.05},
+    },
+    "power_limits": {
+        "max_power_source_target": {"type": "constant", "value": 15.0},
+        "max_power_target_source": {"type": "constant", "value": 5.0},
     },
 }
 ```
 
-### Base element flow pattern
+The subentry's `title` matches `name`, and its `subentry_type` matches `element_type`.
 
-All element flows use `ElementFlowMixin` which provides:
+### Base element flow classes
 
-- Entry creation with proper subentry linkage
-- Duplicate prevention
-- Standard error handling
+Every element flow subclasses `ElementSubentryFlow` in [`flows/element_flow.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/element_flow.py) and declares its `element_type` as a class attribute.
+The base class provides name validation, the participants an element can connect to, endpoint validation, and the save path.
+Before saving, it asks which states mean on and off for any on/off input that reads an entity reporting words rather than booleans.
 
-The element flow mixin is in `custom_components/haeo/flows/element_flow.py`.
+Most element types configure a form of sectioned inputs.
+Their flows subclass `SectionedElementSubentryFlow` in [`flows/sectioned_flow.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/sectioned_flow.py) and declare `element_type` and a `sections` tuple of `SectionDefinition`s as class attributes.
+That class builds the form, defaults, validation, and stored config from those declarations.
+Fields outside the sections come from overriding its hooks: `_top_level_entries` and `_top_level_defaults` add them to the form, `_section_entries` and `_section_defaults` adjust the sections, `_validate_fields` checks them, and `_config_fields` stores them.
+It also shows the pricing fields an element type surfaces from policy rules (its `SurfacedPriceHint`s) in whichever of its sections lists them, and saves them as policy rules rather than in the element's config.
+
+An element that connects to one other element subclasses `ConnectedElementSubentryFlow` in [`flows/connected_flow.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/connected_flow.py), which implements those hooks for the `connection` field, so its flow declares only `element_type` and `sections`.
+
+Flows whose forms do not fit that pattern subclass `ElementSubentryFlow` directly, still declare `element_type` and `sections`, and implement their own steps.
 
 ### Connection endpoint filtering
 
 Connection elements require selecting source and target endpoints from other configured elements.
-The element flow filters available elements based on connectivity level and Advanced Mode setting.
+The element flow filters available elements based on connectivity level and the **Expose raw model elements** hub setting.
 
-Each element type in the `ELEMENT_TYPES` registry defines a connectivity level that controls when it appears in connection selectors.
+Each adapter in `core/adapters/elements/` declares its level in its `connectivity` attribute.
 The `ConnectivityLevel` enum has three values:
 
 - **`ALWAYS`**: Always shown in connection selectors
-- **`ADVANCED`**: Only shown when Advanced Mode is enabled
+- **`ADVANCED`**: Only shown when **Expose raw model elements** is enabled
 - **`NEVER`**: Never shown in connection selectors
 
-This filtering ensures connection endpoints are appropriate for the user's configuration level.
-It prevents invalid connection topologies by excluding elements that shouldn't be connection endpoints.
-See [`custom_components/haeo/elements/__init__.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/elements/__init__.py) for the connectivity level assigned to each element type.
+An element is an endpoint only if a connection to it goes through the same constraints as any other power flow.
+Plain balance points are endpoints.
+An element that applies its own prices, forecasts, limits, or efficiencies on its own connection is `NEVER`, because a connection made directly to it would bypass them.
 
-### Element-specific implementations
+Existing configurations that already connect to a `NEVER` element are reported through the `invalid_connection_endpoints` repair issue.
+`find_invalid_connection_endpoints()` in `validation.py` reads endpoints from the model connections each adapter produces, so it checks every element type the same way.
 
-Each element type has its own flow class in `custom_components/haeo/flows/elements/<element>.py`:
-
-- `BatterySubentryFlowHandler` - Battery element configuration
-- `BatterySectionSubentryFlowHandler` - Battery Section configuration
-- `ConnectionSubentryFlowHandler` - Connection configuration
-- `GridSubentryFlowHandler` - Grid configuration
-- `InverterSubentryFlowHandler` - Inverter configuration
-- `LoadSubentryFlowHandler` - Load configuration
-- `NodeSubentryFlowHandler` - Network node configuration
-- `SolarSubentryFlowHandler` - Solar system configuration
-
-Each flow defines element-specific schema fields, defaults, and validation logic.
-
-## ChooseSelector Config Flow Pattern
+## ChooseSelector config flow pattern
 
 Element types use a sectioned configuration flow with Home Assistant's `ChooseSelector`.
 This selector provides a dropdown letting users pick between different input methods for each field.
 
-### Input Options
+### Input options
 
 Each configurable field uses a `ChooseSelector` with these options:
 
-| Choice   | Description                              | Storage Format            |
-| -------- | ---------------------------------------- | ------------------------- |
-| Entity   | Value comes from Home Assistant sensors  | Entity ID string or list  |
-| Constant | User enters a fixed value directly       | Numeric value or boolean  |
-| None     | Field is not used (optional fields only) | Field omitted from config |
+| Choice   | Description                              | Storage format                       |
+| -------- | ---------------------------------------- | ------------------------------------ |
+| Entity   | Value comes from Home Assistant sensors  | `{"type": "entity", "value": [...]}` |
+| Constant | User enters a fixed value directly       | `{"type": "constant", "value": ...}` |
+| None     | Field is not used (optional fields only) | `{"type": "none"}`                   |
 
 Required fields offer "Entity" and "Constant" choices.
 Optional fields also include "None" to skip the constraint entirely.
 
-### Sectioned Flow
+### Sectioned flow
 
 Most elements configure all inputs in a single step:
 
@@ -220,223 +164,131 @@ Most elements configure all inputs in a single step:
 3. Based on selection, user either picks entities from a dropdown or enters a constant value inline
 4. Submit creates the element with all configuration
 
-Some elements add a follow-up step when optional settings are enabled.
-For example, the battery flow presents a second step for undercharge and overcharge partitions when the user enables partitioning.
-
-### UI Sections
+### UI sections
 
 Config flows group related fields using `data_entry_flow.section` so advanced settings can be collapsed by default.
-Shared section definitions live in `custom_components/haeo/sections/` and include `common`, `pricing`, `efficiency`, `power_limits`, and `forecast`.
-Element-specific sections live alongside the element flow and schema.
+Shared section builders live in [`flows/sections/`](https://github.com/hass-energy/haeo/tree/main/custom_components/haeo/flows/sections), and their TypedDicts and constants live in [`core/schema/sections/`](https://github.com/hass-energy/haeo/tree/main/custom_components/haeo/core/schema/sections).
+Element-specific sections are declared as `SectionDefinition`s in the element's flow, with their keys defined in the element's schema module.
 When using sections, translation strings for labels must live under
 `step.<step_id>.sections.<section_key>.data.<field_name>` (and `data_description` if needed).
+The name and connection fields are top-level form fields, so their labels live under `step.<step_id>.data`.
 
-### Implementation Pattern
+The Home Assistant frontend only shows errors keyed by `base` or by a top-level form field, not by a field inside a section.
+`validate_sectioned_choose_fields()` therefore keys each error by its section, which shows it above that section.
+An error keyed by a field inside a section would re-show the form with no visible message.
 
-The ChooseSelector utilities are in `custom_components/haeo/flows/field_schema.py`:
+### Implementation pattern
+
+The ChooseSelector utilities are in [`flows/field_schema.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/field_schema.py):
 
 - `build_choose_schema_entry()`: Creates the ChooseSelector with entity/constant/none options
 - `build_choose_selector()`: Builds the selector with proper choice ordering
-- `get_preferred_choice()`: Determines which choice should be pre-selected based on defaults or current config
+- `get_preferred_choice()`: Determines which choice comes first from the value the form shows, or the field's defaults when it shows none
 - `get_choose_default()`: Provides default values for the nested selector
 - `convert_choose_data_to_config()`: Converts ChooseSelector output to final config format
 - `preprocess_sectioned_choose_input()`: Normalizes sectioned ChooseSelector input
 - `validate_sectioned_choose_fields()`: Validates sectioned choose fields before conversion
 - `convert_sectioned_choose_data_to_config()`: Converts sectioned ChooseSelector data into sectioned config
 
-The choice ordering in `ChooseSelector` determines the pre-selected option.
-The `get_preferred_choice()` function examines field defaults and current configuration to order choices appropriately.
+The choice ordering in `ChooseSelector` determines the pre-selected option, and Home Assistant applies a field's suggested value to the first choice only.
+Every choose field therefore follows one rule: the first choice is the one holding the value the form shows.
+A form shows the stored values when it opens and the submitted input when it is shown again with an error, and its flow passes those same values to `get_preferred_choice()`.
+That function reads both forms of a value: a stored entity, constant, or none, and a submitted list of entity IDs, number, or nothing.
+Element forms, the pricing fields they surface from policy rules, and the policy rule price all build their selectors this way.
 
-### Entity Creation
+### Entity creation
 
-HAEO creates input entities (number/switch) for fields configured with "Constant".
-These entities allow runtime adjustment of constant values without reconfiguring the element.
-Fields linked to external entities use those entities directly without creating HAEO input entities.
+HAEO creates an input entity (number or switch) for every field configured with "Entity" or "Constant".
+A constant field's entity is editable, so its value can be adjusted at runtime without reconfiguring the element.
+An entity field's entity is driven by its source sensors and shows the value HAEO loaded from them.
+Fields configured with "None" get no input entity.
 
-## Field Schema System
+## Field schema system
 
 HAEO uses a typed schema system to define element configuration fields.
-The schema system provides type safety, validation, and data loading from Home Assistant entities.
+The schema says what each field stores, how the config flow presents it, and how its value loads at runtime.
 
-### ELEMENT_TYPES Registry
+### Element type registry
 
-All element types are registered in `custom_components/haeo/elements/__init__.py`:
+All element types are registered in `ELEMENT_TYPES` in [`core/adapters/registry.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/core/adapters/registry.py), mapping each `ElementType` to its adapter.
+Each adapter implements the `ElementAdapter` protocol:
 
-```python
-ELEMENT_TYPES: dict[ElementType, ElementRegistryEntry] = {
-    "battery": ElementRegistryEntry(
-        schema=BatteryConfigSchema,  # TypedDict for UI configuration
-        data=BatteryConfigData,  # TypedDict for loaded values
-        defaults={...},  # Default field values
-        translation_key="battery",  # For UI localization
-        adapter=create_battery,  # Creates model elements
-        extract=extract_battery,  # Extracts optimization results
-    ),
-    # ... other element types
-}
-```
+- **Attributes**: `element_type`, `advanced`, `connectivity`, `can_source`, `can_sink`, `switchboard`, `device_names`, and `buffer_roles`
+- **`model_elements(config)`**: Turns a loaded config into model element parameters
+- **`outputs(name, model_outputs, ...)`**: Maps model outputs to the element's device outputs
 
-The registry provides:
+[`elements/__init__.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/elements/__init__.py) re-exports the registry and adds the Home Assistant-side lookups built from the schemas, such as `get_input_fields()` and `get_input_field_schema_info()`, which returns a `FieldSchemaInfo` for each input field.
 
-- **Schema/Data class pairs**: Dual TypedDict pattern for type safety
-- **Default values**: Pre-populated fields in the UI
-- **Adapter functions**: Convert loaded data to model elements
-- **Result extractors**: Convert optimization results to sensor data
+### Schema vs data mode
 
-### Schema vs Data Mode
+Each element type has two TypedDict definitions in `core/schema/elements/<element_type>.py`:
 
-Each element type has two TypedDict definitions:
+**Schema mode** (`*ConfigSchema`): What the config flow stores in the subentry
 
-**Schema mode** (`*ConfigSchema`): What the user enters in the UI
+- Each input field holds a schema value: `{"type": "entity", "value": [entity IDs]}`, `{"type": "constant", "value": number or bool}`, or `{"type": "none"}`
+- Field hints attached with `Annotated` describe how each field loads
 
-- Contains entity IDs as strings
-- Used during config flow form display and validation
+**Data mode** (`*ConfigData`): What the adapters and optimizer use
 
-**Data mode** (`*ConfigData`): What the optimizer uses
+- Each input field holds its loaded value: a float, a bool, or a NumPy array over the horizon
+- A field configured as "None" takes its field's default, such as 100% efficiency, or is left out when it has none
 
-- Contains loaded numeric values
-- Produced by the `load()` function during coordinator updates
+`GridConfigSchema` and `GridConfigData` in [`core/schema/elements/grid.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/core/schema/elements/grid.py) are a small example of the pair.
+`is_element_config_schema()` in [`core/schema/elements/conformance.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/core/schema/elements/conformance.py) checks that stored data conforms to its element type's schema.
 
-```python
-# Schema mode: entity IDs with Annotated metadata
-class BatteryConfigSchema(TypedDict):
-    capacity: EnergySensorFieldSchema  # Annotated[str, EntitySelect(...), TimeSeries(...)]
+### Field hints
 
+Field hints in [`core/schema/field_hints.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/core/schema/field_hints.py) attach to schema fields through `Annotated` metadata:
 
-# Data mode: loaded values
-class BatteryConfigData(TypedDict):
-    capacity: EnergySensorFieldData  # Annotated[list[float], ...]
-```
+- **`FieldHint`**: One input field.
+    `output_type` sets its unit, device class, and default limits.
+    `time_series` and `boundaries` choose between a scalar, a value per period, and a value per boundary.
+    `default_mode` and `default_value` choose what the config flow pre-selects.
+    `min_value`, `max_value`, `step`, `force_required`, `calendar`, and `meter` refine it further.
+    `outputs` makes the field feed several inputs instead of being one, each loaded under its own name with its own hint and entity, such as one calendar feeding both a window and a due amount.
+- **`SectionHints`**: The field hints for the fields inside a section
+- **`ListFieldHints`**: The field hints for each item of a list field, such as policy rules
+- **`SurfacedPriceHint`**: A pricing field shown on an element's form but stored as a policy rule
 
-### Field Metadata with Annotated
+`elements/field_hints.py` turns these hints into the `InputFieldInfo` that the config flow and the input entities use.
+A new kind of field is usually a new `OutputType` or a new hint attribute rather than a new class.
 
-Fields use `Annotated` types with composable metadata markers:
-
-```python
-from typing import Annotated
-
-# Define field type with composed metadata
-EnergySensorFieldSchema = Annotated[
-    str,
-    EntitySelect(accepted_units=ENERGY_UNITS),
-    TimeSeries(accepted_units=ENERGY_UNITS),
-]
-
-
-class BatteryConfigSchema(TypedDict):
-    capacity: EnergySensorFieldSchema  # Entity ID with attached metadata
-```
-
-The composable metadata types are:
-
-- **Validator subclasses**: Define schema validation and UI selectors (e.g., `PositiveKW`, `Percentage`, `EntitySelect`)
-- **LoaderMeta subclasses**: Specify how values are loaded at runtime (e.g., `ConstantFloat`, `TimeSeries`)
-- **Default**: Provides default values for config flow UI forms
-
-### Available Field Types
-
-Field types are defined in `custom_components/haeo/core/schema/fields.py`:
-
-| Validator Class | Purpose                       | Base Type |
-| --------------- | ----------------------------- | --------- |
-| `PositiveKW`    | Positive power values in kW   | `float`   |
-| `AnyKW`         | Power flow (pos or neg) in kW | `float`   |
-| `PositiveKWH`   | Positive energy values in kWh | `float`   |
-| `Price`         | Price values in \$/kWh        | `float`   |
-| `Percentage`    | Percentage values (0-100)     | `float`   |
-| `BatterySOC`    | Battery SOC percentage        | `float`   |
-| `Boolean`       | Boolean flags                 | `bool`    |
-| `Name`          | Free-form text names          | `str`     |
-| `ElementName`   | References to other elements  | `str`     |
-| `EntitySelect`  | Entity sensor references      | `str`     |
-
-### Data Loading Flow
+### Data loading flow
 
 The schema system integrates with data loading:
 
-1. User enters entity IDs in config flow (Schema mode)
-2. Voluptuous validators ensure valid entity selection
-3. On coordinator update, `load()` converts Schema → Data mode
-4. LoaderMeta markers determine which loader extracts values from Home Assistant
-5. Adapter functions receive Data mode config to create model elements
+1. The user picks "Entity", "Constant", or "None" for each field, and the config flow stores the schema value (Schema mode)
+2. `validate_sectioned_choose_fields()` checks the input before it is stored
+3. At setup, each entity or constant field gets an input store, which resolves its value with `resolve_field` as its field hint directs
+4. The coordinator assembles each element's Data mode config from the stores' resolved values with `load_element_config_from_values`
+5. Adapters receive the Data mode config and create model elements
 
-For details on loaders, see [Data Loading](data-loading.md).
+For details on loading, see [Data loading](data-loading.md).
 
-## Options Flow
+## Options flow
 
-The options flow allows users to edit hub optimization settings after initial setup.
-Elements are managed as separate config entries (added/edited/removed through the main integration flow), not through the options flow.
+The options flow edits the hub settings after initial setup: the planning horizon, the debounce window, the input hold, **Expose raw model elements**, relaxing infeasible plans, and forecast recording.
+Elements are managed as subentries, not through the options flow.
 
-The options flow implementation is in `custom_components/haeo/flows/options.py`.
+The options flow implementation is in [`flows/options.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/flows/options.py).
+It writes the settings back into the hub entry's `data` sections, and the entry's update listener reloads the integration to apply them.
 
-### Key points
+## Element management
 
-- Options flow edits hub-level optimization settings (planning horizon preset, tier configuration, debounce window, advanced mode, forecast recording)
-- Element configuration happens via separate config entries
-- Settings stored in `config_entry.data` under section keys
-- Changes trigger coordinator reload to apply new parameters
+Users add, reconfigure, and delete elements as subentries from the hub's integration page.
+Each element type the hub supports appears as an add option there, and each subentry's menu offers reconfigure and delete.
+Reconfiguring an element runs its flow's `reconfigure` step, which shows the same form as creation.
+See the [user configuration guide](../user-guide/configuration.md) for end-user instructions.
 
-## Element Management
-
-Elements are not managed through the hub's options flow.
-Instead, users add/edit/remove elements as independent config entries through the main "Add Integration" flow.
-
-### User workflow
-
-**Adding elements:**
-
-1. Navigate to **Settings** → **Devices & Services**
-2. Click **Add Integration**
-3. Search for "HAEO"
-4. Select element type (battery, grid, etc.)
-5. Choose parent hub
-6. Configure element parameters
-
-**Editing elements:**
-
-1. Find the element entry in **Devices & Services**
-2. Click **Configure** on the element entry
-3. Modify parameters
-4. Submit changes
-
-**Removing elements:**
-
-1. Find the element entry in **Devices & Services**
-2. Click the three-dot menu
-3. Select **Delete**
-
-The hub coordinator automatically detects element changes on the next update cycle.
-See [user configuration guide](../user-guide/configuration.md) for end-user instructions.
-
-## Testing Config Flow
+## Testing config flow
 
 Config flow testing uses Home Assistant's [testing fixtures](https://developers.home-assistant.io/docs/development_testing/#test-fixtures) and follows standard patterns.
 
-Comprehensive test coverage is in `flows/tests/`, including:
+Hub and options flow tests are in [`flows/tests/`](https://github.com/hass-energy/haeo/tree/main/custom_components/haeo/flows/tests), and each element type's flow tests are in [`flows/elements/tests/`](https://github.com/hass-energy/haeo/tree/main/custom_components/haeo/flows/elements/tests).
+Shared element flow tests in `flows/tests/test_element_flows.py` run against every element type using the configurations in `flows/tests/test_data/<element_type>.py`.
+See the [testing guide](testing.md) for details.
 
-- Hub flow success and duplicate prevention
-- Element flow with hub selection
-- Options flow for editing settings
-- Error handling scenarios
-- Validation logic
-
-Example test pattern:
-
-```python
-async def test_hub_flow_success(hass: HomeAssistant) -> None:
-    """Test successful hub creation."""
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
-
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"],
-        user_input={CONF_NAME: "Test Hub", CONF_HORIZON_HOURS: 48},
-    )
-
-    assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert result["data"] == {INTEGRATION_TYPE: INTEGRATION_TYPE_HUB}
-```
-
-## Related Documentation
+## Related documentation
 
 <div class="grid cards" markdown>
 
@@ -448,7 +300,7 @@ async def test_hub_flow_success(hass: HomeAssistant) -> None:
 
     [:material-arrow-right: Architecture guide](architecture.md)
 
-- :material-database:{ .lg .middle } **Data Loading**
+- :material-database:{ .lg .middle } **Data loading**
 
     ---
 
@@ -456,7 +308,7 @@ async def test_hub_flow_success(hass: HomeAssistant) -> None:
 
     [:material-arrow-right: Data loading guide](data-loading.md)
 
-- :material-network:{ .lg .middle } **Energy Models**
+- :material-network:{ .lg .middle } **Energy models**
 
     ---
 
@@ -472,7 +324,7 @@ async def test_hub_flow_success(hass: HomeAssistant) -> None:
 
     [:material-arrow-right: Testing guide](testing.md)
 
-- :material-file-document:{ .lg .middle } **User Configuration Guide**
+- :material-file-document:{ .lg .middle } **User configuration guide**
 
     ---
 
@@ -480,7 +332,7 @@ async def test_hub_flow_success(hass: HomeAssistant) -> None:
 
     [:material-arrow-right: Configuration guide](../user-guide/configuration.md)
 
-- :material-home-assistant:{ .lg .middle } **Home Assistant Config Flow**
+- :material-home-assistant:{ .lg .middle } **Home Assistant config flow**
 
     ---
 
@@ -488,7 +340,7 @@ async def test_hub_flow_success(hass: HomeAssistant) -> None:
 
     [:material-arrow-right: HA Config Flow](https://developers.home-assistant.io/docs/config_entries_config_flow_handler/)
 
-- :material-home-assistant:{ .lg .middle } **Data Entry Flow**
+- :material-home-assistant:{ .lg .middle } **Data entry flow**
 
     ---
 

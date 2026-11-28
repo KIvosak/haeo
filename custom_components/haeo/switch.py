@@ -4,29 +4,28 @@ import logging
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from custom_components.haeo import HaeoConfigEntry
-from custom_components.haeo.const import ELEMENT_TYPE_NETWORK
 from custom_components.haeo.core.const import CONF_ELEMENT_TYPE
-from custom_components.haeo.core.schema import is_none_value
-from custom_components.haeo.elements import (
-    get_input_fields,
-    get_nested_config_value_by_path,
-    is_element_config_schema,
-    iter_input_field_paths,
-)
+from custom_components.haeo.core.schema.elements.conformance import is_element_config_schema
+from custom_components.haeo.elements import get_input_fields, get_list_input_fields, iter_input_field_paths
+from custom_components.haeo.elements.input_fields import is_switch_field_info
 from custom_components.haeo.entities.auto_optimize_switch import AutoOptimizeSwitch
 from custom_components.haeo.entities.device import get_or_create_element_device, get_or_create_network_device
 from custom_components.haeo.entities.haeo_switch import HaeoInputSwitch
+from custom_components.haeo.util import network_subentry
 
 _LOGGER = logging.getLogger(__name__)
+
+# Switch entities are backed by InputStore state, not by external I/O, so unlimited parallel updates is safe
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: HaeoConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up HAEO switch entities from a config entry.
 
@@ -43,8 +42,6 @@ async def async_setup_entry(
     runtime_data = config_entry.runtime_data
     horizon_manager = runtime_data.horizon_manager
 
-    entities: list[SwitchEntity] = []
-
     # Create input switches for each element's boolean fields
     for subentry in config_entry.subentries.values():
         if not is_element_config_schema(subentry.data):
@@ -53,14 +50,16 @@ async def async_setup_entry(
         element_type = element_config[CONF_ELEMENT_TYPE]
 
         # Get input field definitions for this element type
-        input_fields = get_input_fields(element_config)
+        input_fields = get_input_fields(element_type)
+        list_input_fields = get_list_input_fields(element_config)
+        all_fields = {**input_fields, **list_input_fields}
 
         # Filter to only switch fields (by entity description class name)
         # Note: isinstance doesn't work due to Home Assistant's frozen_dataclass_compat wrapper
         switch_fields = [
             (field_path, field_info)
-            for field_path, field_info in iter_input_field_paths(input_fields)
-            if type(field_info.entity_description).__name__ == "SwitchEntityDescription"
+            for field_path, field_info in iter_input_field_paths(all_fields)
+            if is_switch_field_info(field_info)
         ]
 
         if not switch_fields:
@@ -70,10 +69,12 @@ async def async_setup_entry(
         # Input entities go on the main device (element_type matches device_name)
         device_entry = get_or_create_element_device(hass, config_entry, subentry, element_type)
 
+        entities: list[SwitchEntity] = []
         for field_path, field_info in switch_fields:
-            # Only create entities for configured fields
-            config_value = get_nested_config_value_by_path(subentry.data, field_path)
-            if config_value is None or is_none_value(config_value):
+            # Only create entities for fields that have a prebuilt store
+            # (none/disabled fields are skipped during store construction)
+            store = runtime_data.input_stores.get((subentry.title, field_path))
+            if store is None:
                 continue
 
             entity = HaeoInputSwitch(
@@ -83,28 +84,21 @@ async def async_setup_entry(
                 field_path=field_path,
                 device_entry=device_entry,
                 horizon_manager=horizon_manager,
+                store=store,
             )
             entities.append(entity)
+            _LOGGER.debug("Created input switch: %s.%s", subentry.title, ".".join(field_path))
 
-            # Register in runtime_data for coordinator access
-            element_name = subentry.title
-            runtime_data.input_entities[(element_name, field_path)] = entity
-            _LOGGER.debug("Registered input entity: %s.%s", element_name, ".".join(field_path))
+        _LOGGER.debug("Creating %d switch entities for %s", len(entities), subentry.title)
+        async_add_entities(entities, config_subentry_id=subentry.subentry_id)
 
     # Create auto-optimize switch for the network device
-    network_subentry = next(s for s in config_entry.subentries.values() if s.subentry_type == ELEMENT_TYPE_NETWORK)
-
-    network_device = get_or_create_network_device(hass, config_entry, network_subentry)
+    network = network_subentry(config_entry)
+    network_device = get_or_create_network_device(hass, config_entry, network)
     auto_optimize_switch = AutoOptimizeSwitch(
         config_entry=config_entry,
         device_entry=network_device,
     )
-    entities.append(auto_optimize_switch)
     runtime_data.auto_optimize_switch = auto_optimize_switch
+    async_add_entities([auto_optimize_switch], config_subentry_id=network.subentry_id)
     _LOGGER.debug("Created auto-optimize switch for network")
-
-    if entities:
-        _LOGGER.debug("Creating %d switch entities", len(entities))
-        async_add_entities(entities)
-    else:
-        _LOGGER.debug("No switch entities to create for entry %s", config_entry.entry_id)

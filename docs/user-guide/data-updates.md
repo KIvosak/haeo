@@ -6,7 +6,7 @@ Use it to understand where the data comes from, what prompts an optimization, an
 ## How HAEO receives data
 
 HAEO uses an intermediate input entity layer to receive data from external sensors.
-Each configuration field that accepts sensor data creates a corresponding input entity (Number or Switch) in Home Assistant.
+Each configuration field you set, whether to a constant or to sensors, creates a corresponding input entity (Number or Switch) in Home Assistant.
 These input entities load values from external sensors you select, transform them as needed, and make them available with a `forecast` attribute containing time-series data.
 
 Input entities operate in one of two modes:
@@ -15,7 +15,7 @@ Input entities operate in one of two modes:
 - **Driven**: Value loaded from an external sensor or forecast (e.g., electricity prices)
 
 You can find input entities in Home Assistant's entity list with the `config` entity category.
-They appear with names like `number.{element}_{field}` (for example, `number.battery_capacity`).
+Their entity IDs combine the element's name with the field's display name, so the capacity of a battery named "Battery" is `number.battery_capacity`.
 
 ## What triggers an optimization
 
@@ -24,7 +24,7 @@ HAEO runs a new optimization when either of the following happens:
 - An input entity's state changes (new data arrives from a tracked sensor).
 - The optimization horizon advances past a period boundary.
 
-The system is event-driven with guaranteed updates at horizon boundaries (for example, every 1 minute for the finest tier).
+The system is event-driven with guaranteed updates when the horizon advances (for example, every minute with a preset horizon, or whenever a horizon sensor changes).
 When sensor data changes between boundaries, the corresponding input entity updates, which triggers a new optimization.
 
 To avoid running multiple optimizations in quick succession, HAEO uses internal debouncing.
@@ -33,8 +33,8 @@ Related updates that arrive close together are grouped, and optimization runs af
 ## Manual refresh options
 
 Sometimes you want the latest recommendation right away.
-You can trigger a manual refresh from the entity details page or by calling the standard Home Assistant update service for any HAEO sensor.
-Manual refreshes skip the waiting period and start a new optimisation as soon as they are invoked.
+Run the [`haeo.optimize` action](actions.md#run-an-optimization) to start a new optimization immediately.
+It skips the waiting period and runs even when the **Auto optimize** switch is off.
 
 ## Troubleshooting stale data
 
@@ -53,8 +53,7 @@ If input entities show valid data but sensors still seem stale:
 Persistent problems usually point to missing inputs or external services that need attention.
 
 Monitor your system occasionally to ensure updates finish comfortably within the time windows that matter for your automations.
-Long optimization runs usually mean the problem has become quite large, so start by simplifying inputs before you tweak the look-ahead horizon.
-Review the [custom tier guidance](configuration.md#custom-tiers) before changing that value.
+Long optimization runs usually mean the problem has become quite large, so start by simplifying inputs before you shorten the [planning horizon](configuration.md#planning-horizon).
 
 ## Debugging updates
 
@@ -85,7 +84,7 @@ Use developer tools to inspect the system state:
 1. Navigate to Developer Tools → States
 2. Find input entities (Number and Switch entities for your configured elements) and check their states and `forecast` attributes
 3. Find output sensors and check their states and attributes
-4. Check the optimization status sensor for error messages
+4. Check the optimization status sensor's `error` attribute for the cause of a failed optimization
 
 ### Monitor with automations
 
@@ -96,7 +95,7 @@ automation:
   - alias: HAEO persistent failure alert
     trigger:
       - platform: state
-        entity_id: sensor.{network_name}_optimization_status
+        entity_id: sensor.optimizer_status
         to: failed
         for:
           minutes: 15
@@ -109,26 +108,16 @@ automation:
             Check configuration and logs.
 ```
 
-See the [Automations guide](automations.md) for more monitoring examples.
-
 ## Using updated sensors in automations
 
 HAEO sensors update automatically when new optimizations complete.
 Automations can trigger on state changes to respond to updated recommendations.
 
-**See the [Automations guide](automations.md) for complete examples** of:
+[Automating your hardware](automations.md) explains how to turn each new plan into control of your inverter, with:
 
-- Applying battery charge/discharge recommendations
-- Solar curtailment based on optimization
-- Notifications on optimization failure
-- Safety checks and override patterns
-
-**Key considerations when building automations**:
-
-- Check sensor availability before using values
-- Add rate limiting to prevent rapid hardware changes
-- Include manual override mechanisms
-- Prioritize safety systems above optimization recommendations
+- Rules for choosing your inverter's mode from the plan
+- Price guards for negative prices
+- A manual override and a safe fallback when no plan is available
 
 ## Frequently asked questions
 
@@ -149,9 +138,9 @@ HAEO is event-driven, so optimizations run immediately when input data changes.
 To improve responsiveness:
 
 - Ensure your source sensors update frequently (check their polling intervals)
-- Adjust interval tiers for faster solving (reduce tier counts or increase durations) after consulting the [custom tier guidance](configuration.md#custom-tiers)
+- Choose a shorter [planning horizon](configuration.md#planning-horizon) preset, or a forecast sensor with fewer periods, for faster solving
 - Simplify network topology when possible
-- Trigger manual updates via service calls when you need immediate feedback
+- Run the [`haeo.optimize` action](actions.md#run-an-optimization) when you need immediate feedback
 
 ### How do I inspect input entity data?
 
@@ -164,7 +153,7 @@ To inspect input data:
 2. Search for your element names (e.g., `number.battery_` or `switch.solar_`)
 3. Expand the `forecast` attribute to see the time-series data
 
-See the [Input Entities guide](../developer-guide/inputs.md) for more details on how input entities work.
+See [How HAEO receives data](#how-haeo-receives-data) above for the two modes input entities work in.
 
 ### Do I need to restart Home Assistant after configuration changes?
 
@@ -176,7 +165,7 @@ No. Configuration changes through the UI take effect immediately:
 
 Only changes to integration code (development) require restart.
 
-## Next Steps
+## Next steps
 
 Focus on these areas to keep data updates reliable and useful.
 
@@ -198,7 +187,7 @@ Focus on these areas to keep data updates reliable and useful.
 
     Trigger actions when HAEO publishes fresh recommendations.
 
-    [:material-arrow-right: Automation patterns](automations.md)
+    [:material-arrow-right: Automating your hardware](automations.md)
 
 - :material-help-circle-outline:{ .lg .middle } __Resolve persistent issues__
 

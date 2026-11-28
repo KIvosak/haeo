@@ -1,35 +1,36 @@
 # Architecture
 
 HAEO follows Home Assistant integration patterns with specialized optimization components.
-This guide focuses on HAEO-specific architecture.
+This guide focuses on HAEO-specific architecture and where each part lives.
 For Home Assistant fundamentals, see the [Home Assistant developer documentation](https://developers.home-assistant.io/).
 
-## Layered Architecture
+## Layered architecture
 
-HAEO separates user configuration from mathematical modeling through two distinct layers:
+HAEO separates user configuration from mathematical modeling through two layers:
 
-**Device Layer**: User-configured elements (Battery, Grid, Solar, Load, Node, Connection) that integrate with Home Assistant sensors and present user-friendly outputs.
+**Device layer**: The element types a user configures, one per member of `ElementType`.
+They read Home Assistant sensors and present user-facing outputs.
 
-**Model Layer**: Mathematical building blocks that form the linear programming problem.
+**Model layer**: Mathematical building blocks that form the linear programming problem.
 
-The [Adapter Layer](adapter-layer.md) transforms between these layers, enabling composition where a single Device Layer element creates multiple Model Layer elements and devices.
+The [adapter layer](adapter-layer.md) transforms between these layers, so a single device layer element can create several model elements and devices.
 
 ```mermaid
 graph LR
-    subgraph "Device Layer"
-        Config[User Configuration]
+    subgraph "Device layer"
+        Config[User configuration]
     end
 
-    subgraph "Adapter Layer"
-        Adapt[Element Adapters]
+    subgraph "Adapter layer"
+        Adapt[Element adapters]
     end
 
-    subgraph "Model Layer"
-        Model[LP Model]
+    subgraph "Model layer"
+        Model[LP model]
     end
 
     subgraph "Output"
-        Sensors[HA Sensors]
+        Sensors[HA sensors]
     end
 
     Config --> Adapt
@@ -38,204 +39,108 @@ graph LR
     Adapt --> Sensors
 ```
 
-See [Modeling Documentation](../modeling/index.md) for detailed layer descriptions.
+See [Modeling documentation](../modeling/index.md) for detailed layer descriptions.
 
-## System Overview
+## Setup sequence
+
+`async_setup_entry` in [`__init__.py`](https://github.com/hass-energy/haeo/blob/main/custom_components/haeo/__init__.py) builds the runtime in this order:
+
+1. The [HorizonManager](horizon-manager.md) is created and stored in `runtime_data`.
+2. `build_input_stores` creates one input store per configured field into `runtime_data.input_stores`, and the calendar loader starts.
+3. The coordinator is created from the same subentry snapshot.
+4. The input platforms (Number, Switch) wrap the stores as entities, and setup waits for every store to settle.
+5. `coordinator.async_initialize()` builds the network, then the first optimization runs.
+6. The output platform (Sensor) adds the optimization status sensor and the output sensors.
+7. The update listener is registered, so later config changes reload the hub.
+
+Setup never fails permanently: any error raises `ConfigEntryNotReady`, so Home Assistant retries on a backoff of up to about 80 seconds.
+A failed attempt also leaves a one-shot listener that retries at once when the config changes, so a fix made through a flow applies without waiting for the backoff.
 
 ```mermaid
 graph LR
-    Sensors[External Sensors] --> IE[Input Entities]
-    IE --> Coord[Coordinator]
-    Coord --> Model[Network Model]
-    Model --> Sensors2[Output Sensors]
+    Sensors[External sensors] --> Stores[Input stores]
+    Stores --> Coord[Coordinator]
+    Coord --> Model[Network model]
+    Model --> Out[Output sensors]
 ```
 
-The system uses a two-phase platform setup:
-
-1. **Input phase**: HorizonManager created, then Input Platforms (Number, Switch) load and expose configuration data
-2. **Output phase**: Coordinator reads from input entities, runs optimization, and Output Platforms (Sensor) display results
-
-## Core Components
-
-### Config Flow (`config_flow.py`, `flows/`)
-
-User-facing configuration via the Home Assistant UI.
-The hub flow creates the main entry and exposes additional flows so users can add and manage elements without leaving the standard interface.
-
-See the Home Assistant documentation for the underlying patterns:
-
-- [Config Entries](https://developers.home-assistant.io/docs/config_entries_index/)
-- [Config Flow Handler](https://developers.home-assistant.io/docs/config_entries_config_flow_handler/)
-- [Data Entry Flow](https://developers.home-assistant.io/docs/data_entry_flow_index/)
-
-### HorizonManager (`inputs/horizon_manager.py`)
-
-Manages synchronized forecast time windows for all input entities.
-Created early in setup before any entity platforms load.
-Computes period boundaries from tier configuration and notifies subscribers when the horizon advances.
-
-See the [Horizon Manager guide](horizon-manager.md) for details.
-
-### Input Entities (`inputs/`)
-
-Intermediate layer between external sensors and the optimization model.
-Number and Switch entities load, transform, and expose configuration values with forecast attributes.
-Operate in two modes: EDITABLE (user-configurable constants) or DRIVEN (values from external sensors).
-
-See the [Input Entities guide](inputs.md) for details.
-
-### Coordinator (`coordinator/`)
-
-Event-driven manager that reads pre-loaded data from input entities, builds the network, runs optimization, and distributes results.
-Each hub entry creates one coordinator instance.
-
-The coordinator is organized as a module in `coordinator/`:
-
-- `coordinator/coordinator.py`: Main coordinator class and optimization cycle
-- `coordinator/network.py`: Network building functions (`create_network()`, `update_element()`)
-
-See the [DataUpdateCoordinator documentation](https://developers.home-assistant.io/docs/integration_fetching_data/#coordinated-single-api-poll-for-data-for-all-entities) for the base pattern.
-HAEO's coordinator reads from `runtime_data.inputs`, assembles the optimization network, runs the optimizer in an executor, and pushes the results back to sensor entities.
-It triggers optimization on input entity state changes or horizon boundary crossings.
-
-See the [Coordinator guide](coordinator.md) for event-driven update patterns.
-
-### Data loaders (`data/`)
-
-Data loaders translate Home Assistant sensor data into time series aligned with the optimization horizon.
-Input entities call loaders to extract, combine, and fuse forecast data from external sensors.
-Loaders also validate sensor availability during the config flow.
-Keep new loaders focused on a single responsibility and reuse the shared parser utilities where possible.
-
-See the [Data Loading guide](data-loading.md) for the extraction pipeline.
-
-### Network Builder
-
-Creates optimization model from config:
-
-- Instantiates element objects (Battery, Grid, etc.)
-- Creates Connection objects
-- Builds Network container
-- Validates structure
-
-### Network Model (`core/model/`)
-
-LP representation using HiGHS solver:
-
-- **Element**: Base class with declarative constraint and cost specification
-- **Network**: Container that aggregates element contributions and runs optimization
-
-Model elements are organized in `core/model/elements/` subdirectory.
-Elements declare their constraints and costs using decorators, and the network automatically aggregates them.
-
-See [Modeling Documentation](../modeling/index.md) for mathematical formulations and element types.
-
-### Optimization
-
-Uses the HiGHS linear programming solver directly via the `highspy` Python bindings to solve the energy optimization problem.
-Minimizes cost while respecting all constraints, returning optimal cost and decision variable values.
-
-Elements use decorators to declare constraints and costs, which the network automatically aggregates.
-When parameters update (like forecast changes), only affected constraints are rebuilt (warm start optimization).
-
-### Sensors (`sensors/`)
-
-Sensor entities expose optimization outputs through standard Home Assistant constructs.
-Separate modules handle network-level metrics and per-element values, and every sensor carries a forecast attribute so downstream automations can look ahead.
-
-See the Home Assistant documentation:
-
-- [Entity creation](https://developers.home-assistant.io/docs/core/entity/)
-- [Sensor entity](https://developers.home-assistant.io/docs/core/entity/sensor/)
-- [Platform development](https://developers.home-assistant.io/docs/creating_platform_index/)
-- [Device Registry](https://developers.home-assistant.io/docs/device_registry_index/)
-
-### Model Architecture (`core/model/`)
-
-Separate subsystem implementing the optimization model:
-
-**Design principles**:
-
-- Pure Python linear programming using HiGHS via `highspy`
-- Declarative constraint and cost specification using decorators
-- Elements declare their requirements; network aggregates automatically
-- Parameter updates trigger selective constraint rebuilding (warm start)
-- No Home Assistant dependencies in model layer
-
-**Key components**:
-
-- `Element`: Base class with declarative pattern
-- `core/model/elements/`: Element implementations
-- `core/model/reactive/`: Infrastructure for parameter tracking and constraint caching
-- `Network`: Aggregates element contributions and runs optimization
-
-See [Energy Models guide](energy-models.md) for implementing new elements and [Modeling Documentation](../modeling/index.md) for mathematical details.
-
-## Code Organization
-
-The integration lives under `custom_components/haeo/` and follows Home Assistant layout conventions.
-Rather than documenting every file, focus on how the major areas collaborate:
-
-- **Entry points**: `__init__.py`, `config_flow.py`, and `coordinator/` bootstrap the integration, collect user input, and run optimizations.
-- **Flows (`flows/`)**: Houses hub, element, and options flows; each submodule owns the UI schema for a related group of entries.
-- **Input layer (`inputs/`)**: HorizonManager, Number platform, Switch platform, and InputFieldInfo for intermediate input entities.
-- **Data layer (`core/data/`)**: Loader modules turn Home Assistant sensors and forecasts into normalized time series. Called by input entities.
-- **Model (`core/model/`)**: Pure Python optimization layer with declarative constraints and costs.
-    - `core/model/elements/`: Model element implementations (Battery, Node, Connection types)
-    - `core/model/reactive/`: Parameter tracking and constraint caching infrastructure
-- **Metadata (`elements/` and `core/schema/`)**: Element registry, configuration defaults, validation, input field mapping, and runtime metadata for every element type.
-- **Presentation (`sensors/`)**: Builds sensor platforms that publish optimization results back to Home Assistant.
-- **Translations (`translations/`)**: Provides user-facing strings for config flows and entity names.
-
-## Extension Points
-
-### Adding Element Types
-
-1. **Define schema** in `core/schema/elements/{element_type}.py`:
-
-    - `ConfigSchema` and `ConfigData` TypedDicts
-    - `DEFAULTS` dict for optional fields
-
-2. **Implement adapter** in `core/adapters/elements/{element_type}.py`:
-
-    - `available()`, `inputs()`, `model_elements()`, `outputs()`
-
-3. **Implement config flow** in `flows/elements/{element_type}.py`:
-
-    - Config flow with voluptuous schemas using DEFAULTS for suggested values
-
-4. **Register element type** in `elements/__init__.py`:
-
-    - Add `ElementAdapter` to `ELEMENT_TYPES` mapping
-
-5. **Update translations** in `translations/en.json`:
-
-    - Add device and selector entries
-
-6. **Write tests** (colocated with source):
-
-    - Adapter tests in `core/adapters/elements/tests/`
-    - Flow tests in `flows/elements/tests/`
-    - Flow test data in `flows/tests/test_data/{element_type}.py`
-
-7. **Document** the element:
-
-    - User guide in `docs/user-guide/elements/{element_type}.md`
-    - Modeling docs in `docs/modeling/device-layer/{element_type}.md`
-
-### Custom Field Types
-
-Extend `core/schema/fields.py`:
-
-- Create new Validator subclass with `create_schema()` method
-- Add LoaderMeta subclass if needed for custom loading behavior
-- Define field type aliases composing Validator, LoaderMeta, and optional Default
-
-## Related Documentation
+## Packages
+
+The integration lives under `custom_components/haeo/`.
+The `core/` package holds everything with no Home Assistant dependency, which import-linter enforces.
+
+### Core (`core/`)
+
+- **`core/schema/`**: Element config schemas and data TypedDicts, field hints, form sections, and pure migration transforms.
+    The registries `ELEMENT_CONFIG_SCHEMAS`, `ELEMENT_SURFACED_PRICE_HINTS`, and `ELEMENT_REFERENCE_MAPPERS` live in `core/schema/elements/__init__.py`, with `map_element_references` and `referenced_element_names`, which rename and find the elements an element's config names.
+- **`core/adapters/`**: One adapter per element type registered in `ELEMENT_TYPES` (`registry.py`), [policy compilation](policy-compilation.md), and `network_builder.py`, whose `build_network` turns loaded configs into a `Network` and `build_element_updaters` returns an updater per element for it.
+- **`core/data/`**: The `InputStore` behind each input, and the loaders, extractors, and utilities that turn entity states into time series.
+    See the [Data loading guide](data-loading.md).
+- **`core/model/`**: The LP model.
+    `Network` aggregates element constraints and costs, `solver.py` wraps HiGHS, `linear.py` holds the array expressions, and `infeasibility.py` names conflicting constraints and relaxes them when allowed.
+    See the [Energy models guide](energy-models.md).
+- **`core/state.py`**, **`core/annotated_state.py`**, **`core/context.py`**: The state machine protocol the loaders read through, state machines that add calendar events and meter totals to entity states, and the `OptimizationContext` snapshot each optimization records for diagnostics.
+
+### Integration
+
+- **`config_flow.py`, `flows/`**: The hub, options, and element subentry flows.
+    Element flows derive from `ElementSubentryFlow` (`flows/element_flow.py`), most through `SectionedElementSubentryFlow` or `ConnectedElementSubentryFlow`, and declare their element type and form sections, which come from `flows/sections/`.
+    See the [Config flow guide](config-flow.md).
+- **`elements/`**: Input field metadata derived from the schemas, such as `get_input_fields` and `FieldSchemaInfo`, and helpers that read element subentries.
+- **`horizon.py`**: The [HorizonManager](horizon-manager.md).
+- **`input_stores.py`**, **`inputs/`**: Build the input stores from subentries, and the Home Assistant readers behind them: the state machine adapter, the calendar loader, and meter history.
+    See the [Input entities guide](inputs.md).
+- **`coordinator/`**: The [coordinator](coordinator.md), which applies changed inputs to the network, solves it in the executor, and builds outputs.
+    `coordinator/network.py` checks network connectivity and manages the related repair issues.
+- **`number.py`, `switch.py`, `sensor.py`, `entities/`**: The entity platforms and their entity classes, including the optimization status sensor (`entities/haeo_status.py`) and the horizon sensor.
+- **`repairs.py`**: Creates and dismisses repair issues, such as unavailable inputs, a disconnected network, and failed, infeasible, or relaxed optimizations.
+- **`services.py`**: The `haeo.optimize` and `haeo.save_diagnostics` actions.
+- **`diagnostics/`**: Diagnostics export, including the inputs an optimization used so it can be replayed.
+- **`migrations/`**: Config entry migrations, which apply the transforms in `core/schema/migrations/`.
+    The diagnostics CLI replays older exports through the same transforms, such as `migrate_participants`, so both migrate a config alike.
+    Pre-release builds saved entries at version 1.4 before every v1.4 step existed, so an entry or export at 1.4 or later that still has a shape from before v1.4, as `predates_v1_4` detects, gets the v1.4 steps again.
+- **`translations/`**: User-facing strings.
+- **`www/`**: The built Lovelace cards the integration serves.
+    The forecast card's source is in `frontend/haeo-forecast-card/` at the repository root.
+
+## Optimization
+
+The coordinator calls `Network.optimize()` in an executor thread.
+The network minimizes cost and, among equally cheap plans, a time-preference secondary objective, using one blended solve with a calibrated weight.
+Model parameters are `TrackedParam` descriptors, so changing an input invalidates only the constraints that read it, and the next solve warm starts from the previous basis.
+
+When no plan satisfies every constraint, the network raises `InfeasibleError` naming the conflicting rows.
+With the hub's `relax_infeasible` option on, HiGHS instead finds the smallest weighted violation of the constraint rows that makes the model feasible, with power balances giving way before limits and variable bounds never giving way.
+The network solves for cost with those rows widened and records them in `Network.relaxations`; [Solution outcomes](../modeling/index.md#solution-outcomes) gives the weights.
+The coordinator turns both outcomes into repair issues; see [Error handling](coordinator.md#error-handling).
+
+Every failed optimization shows on the optimization status sensor, which stays available while the output sensors do not.
+
+## Extension points
+
+### Adding element types
+
+The [elements skill](https://github.com/hass-energy/haeo/blob/main/.agents/skills/elements/SKILL.md) lists every registry an element type must be added to.
+In outline:
+
+1. Define the schema in `core/schema/elements/{element_type}.py` and register it in `ELEMENT_CONFIG_SCHEMAS`.
+2. Implement the adapter in `core/adapters/elements/{element_type}.py` and register it in `ELEMENT_TYPES`.
+3. Implement the flow in `flows/elements/{element_type}.py`.
+4. Add translations, tests colocated with the source, and user and modeling documentation.
+
+### Custom field types
+
+Fields are described by `FieldHint` in `core/schema/field_hints.py`, attached to the schema with `Annotated`:
+
+- Add an `OutputType` when the field holds a new kind of quantity, with its unit and limits in `elements/field_hints.py`
+- Add a `FieldHint` attribute when the field needs to load or present differently
+- See [Field hints](config-flow.md#field-hints) for the available hints
+
+## Related documentation
 
 <div class="grid cards" markdown>
 
-- :material-timer-outline:{ .lg .middle } **Horizon Manager**
+- :material-timer-outline:{ .lg .middle } **Horizon manager**
 
     ---
 
@@ -243,7 +148,7 @@ Extend `core/schema/fields.py`:
 
     [:material-arrow-right: Horizon manager guide](horizon-manager.md)
 
-- :material-import:{ .lg .middle } **Input Entities**
+- :material-import:{ .lg .middle } **Input entities**
 
     ---
 
@@ -251,7 +156,7 @@ Extend `core/schema/fields.py`:
 
     [:material-arrow-right: Input entities guide](inputs.md)
 
-- :material-sync:{ .lg .middle } **Coordinator Guide**
+- :material-sync:{ .lg .middle } **Coordinator guide**
 
     ---
 
@@ -259,7 +164,7 @@ Extend `core/schema/fields.py`:
 
     [:material-arrow-right: Coordinator guide](coordinator.md)
 
-- :material-network:{ .lg .middle } **Energy Models**
+- :material-network:{ .lg .middle } **Energy models**
 
     ---
 

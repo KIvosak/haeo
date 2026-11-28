@@ -1,136 +1,175 @@
 """Data extractor package for different energy data providers."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import tzinfo
 from enum import StrEnum
-from typing import NamedTuple
+import math
+from typing import Final, NamedTuple, TypeGuard
 
-from custom_components.haeo.core.state import EntityState
-from custom_components.haeo.core.units import DeviceClass, UnitOfMeasurement, convert_to_base_unit
+import numpy as np
+
+from custom_components.haeo.core.model.const import OutputType
+from custom_components.haeo.core.state import ON_OFF_STATE_VALUES, EntityState
+from custom_components.haeo.core.units import (
+    DeviceClass,
+    UnitConversion,
+    UnitOfMeasurement,
+    base_unit_conversion,
+    convert_to_base_unit,
+)
 
 from . import (
     aemo_nem,
     amber2mqtt,
     amberelectric,
+    calendar_events,
     emhass,
     flow_power,
     haeo,
     nordpool,
     open_meteo_solar_forecast,
     solcast_solar,
+    volcast,
 )
 from .utils import EntityMetadata, separate_duplicate_timestamps
 
-# Union of all domain literal types from the extractor modules
-ExtractorFormat = (
-    aemo_nem.Format
-    | amber2mqtt.Format
-    | amberelectric.Format
-    | emhass.Format
-    | flow_power.Format
-    | haeo.Format
-    | nordpool.Format
-    | open_meteo_solar_forecast.Format
-    | solcast_solar.Format
+type RawExtracted = tuple[Sequence[tuple[float, float]] | float, UnitOfMeasurement | str | None, DeviceClass | None]
+"""A parser's data, with its unit and device class before conversion to base units."""
+
+type Parse = Callable[[EntityState, tzinfo, OutputType | None], RawExtracted | None]
+"""Read a state in one format, returning None when the state is not in that format."""
+
+
+def _forecast_format[S](
+    detect: Callable[[EntityState], TypeGuard[S]], extract: Callable[[S, tzinfo], RawExtracted]
+) -> Parse:
+    """Return a parse function for a forecast format, which reads the same whatever the input."""
+
+    def parse(state: EntityState, time_zone: tzinfo, _output_type: OutputType | None) -> RawExtracted | None:
+        return extract(state, time_zone) if detect(state) else None
+
+    return parse
+
+
+def _calendar(state: EntityState, time_zone: tzinfo, output_type: OutputType | None) -> RawExtracted | None:
+    """Read a calendar's events, whose typed values read against the input's output type."""
+    return (
+        calendar_events.Parser.extract(state, time_zone, output_type) if calendar_events.Parser.detect(state) else None
+    )
+
+
+# Every format a state can be read in, tried in order. Volcast entries also
+# carry a Solcast-style pv_estimate, so Volcast comes before Solcast.
+PARSERS: Final[tuple[Parse, ...]] = (
+    _calendar,
+    _forecast_format(aemo_nem.Parser.detect, aemo_nem.Parser.extract),
+    _forecast_format(amber2mqtt.Parser.detect, amber2mqtt.Parser.extract),
+    _forecast_format(amberelectric.Parser.detect, amberelectric.Parser.extract),
+    _forecast_format(emhass.Parser.detect, emhass.Parser.extract),
+    _forecast_format(flow_power.Parser.detect, flow_power.Parser.extract),
+    _forecast_format(haeo.Parser.detect, haeo.Parser.extract),
+    _forecast_format(nordpool.Parser.detect, nordpool.Parser.extract),
+    _forecast_format(open_meteo_solar_forecast.Parser.detect, open_meteo_solar_forecast.Parser.extract),
+    _forecast_format(volcast.Parser.detect, volcast.Parser.extract),
+    _forecast_format(solcast_solar.Parser.detect, solcast_solar.Parser.extract),
 )
 
-# Union of all Extractor class types
-DataExtractor = (
-    type[aemo_nem.Parser]
-    | type[amber2mqtt.Parser]
-    | type[amberelectric.Parser]
-    | type[emhass.Parser]
-    | type[flow_power.Parser]
-    | type[haeo.Parser]
-    | type[nordpool.Parser]
-    | type[open_meteo_solar_forecast.Parser]
-    | type[solcast_solar.Parser]
-)
 
-
-# Dictionary mapping domain strings to their extractor classes
-FORMATS: dict[ExtractorFormat, DataExtractor] = {
-    aemo_nem.DOMAIN: aemo_nem.Parser,
-    amber2mqtt.DOMAIN: amber2mqtt.Parser,
-    amberelectric.DOMAIN: amberelectric.Parser,
-    emhass.DOMAIN: emhass.Parser,
-    flow_power.DOMAIN: flow_power.Parser,
-    haeo.DOMAIN: haeo.Parser,
-    nordpool.DOMAIN: nordpool.Parser,
-    open_meteo_solar_forecast.DOMAIN: open_meteo_solar_forecast.Parser,
-    solcast_solar.DOMAIN: solcast_solar.Parser,
-}
-
-
-class ExtractedData(NamedTuple):
+class ExtractedData[T: Sequence[tuple[float, float]] | float = Sequence[tuple[float, float]] | float](NamedTuple):
     """Container for extracted data and metadata."""
 
-    data: Sequence[tuple[float, float]] | float
+    data: T
     """Extracted forecast data, either a sequence of (timestamp, value) tuples or a single float value."""
     unit: UnitOfMeasurement | str | None
     """Unit of measurement after conversion to base units. (None if unknown)"""
+    source_unit: str | None
+    """Unit of measurement the source states, before conversion. (None if it states none)"""
 
 
-def extract(state: EntityState) -> ExtractedData:
-    """Extract data from a State object and convert to base units."""
+def state_unit(state: EntityState) -> str | None:
+    """Return the unit a state states, or None when it states none."""
+    unit = state.attributes.get("unit_of_measurement")
+    return unit if isinstance(unit, str) else None
 
-    # Extract raw data and unit
-    data: Sequence[tuple[int, float]] | float
-    unit: UnitOfMeasurement | str | None
-    device_class: DeviceClass | None
 
-    if aemo_nem.Parser.detect(state):
-        data, unit, device_class = aemo_nem.Parser.extract(state)
-    elif amber2mqtt.Parser.detect(state):
-        data, unit, device_class = amber2mqtt.Parser.extract(state)
-    elif amberelectric.Parser.detect(state):
-        data, unit, device_class = amberelectric.Parser.extract(state)
-    elif emhass.Parser.detect(state):
-        data, unit, device_class = emhass.Parser.extract(state)
-    elif flow_power.Parser.detect(state):
-        data, unit, device_class = flow_power.Parser.extract(state)
-    elif haeo.Parser.detect(state):
-        data, unit, device_class = haeo.Parser.extract(state)
-    elif nordpool.Parser.detect(state):
-        data, unit, device_class = nordpool.Parser.extract(state)
-    elif open_meteo_solar_forecast.Parser.detect(state):
-        data, unit, device_class = open_meteo_solar_forecast.Parser.extract(state)
-    elif solcast_solar.Parser.detect(state):
-        data, unit, device_class = solcast_solar.Parser.extract(state)
-    else:
-        # If no extractor matched read the state as a single float value
-        data = float(state.state)
-        unit = state.attributes.get("unit_of_measurement")
-        device_class_attr = state.attributes.get("device_class")
-        device_class = DeviceClass.of(device_class_attr)
+def state_unit_conversion(state: EntityState) -> tuple[UnitConversion, UnitOfMeasurement | str | None]:
+    """Return how a state's values convert to base units, by its stated unit and device class, and the base unit."""
+    conversion, base_unit, _ = base_unit_conversion(
+        state_unit(state), DeviceClass.of(state.attributes.get("device_class"))
+    )
+    return conversion, base_unit
+
+
+def extract_reading(state: EntityState) -> ExtractedData[float]:
+    """Read a state's value now, converted to base units, whatever forecast it carries.
+
+    Binary states read as 1 for on and 0 for off, so availability-style
+    sources, such as an EV charger's "connected" binary sensor, load as 1/0.
+
+    Raises:
+        ValueError: If the state is not a reading, such as ``unknown``, a
+            value that is not finite, or zero in a reciprocal unit such as
+            km/kWh, or is a calendar's, whose state only says whether an
+            event is on.
+
+    """
+    if calendar_events.Parser.detect(state):
+        msg = f"Calendar {state.entity_id} has no reading"
+        raise ValueError(msg)
+    raw = state.state.strip().lower()
+    value = ON_OFF_STATE_VALUES[raw] if raw in ON_OFF_STATE_VALUES else float(raw)
+    if not math.isfinite(value):
+        msg = f"{state.entity_id} reads {state.state}, which is not a finite number"
+        raise ValueError(msg)
+    conversion, base_unit = state_unit_conversion(state)
+    return ExtractedData(conversion.apply(value), base_unit, state_unit(state))
+
+
+def extract(state: EntityState, *, time_zone: tzinfo, output_type: OutputType | None = None) -> ExtractedData:
+    """Extract data from a State object and convert to base units.
+
+    The state is read in the first of :data:`PARSERS` that recognizes it,
+    or as its reading when none does. Timestamps without a time zone are
+    read in ``time_zone``, Home Assistant's local time zone.
+
+    A calendar reads the value typed in each event against the input's output
+    type when it is given, so values the input cannot use are ignored.
+
+    Raises:
+        ValueError: If the state has no data, such as a calendar without
+            injected events or a state that is not a reading.
+
+    """
+    parsed = next((found for parse in PARSERS if (found := parse(state, time_zone, output_type)) is not None), None)
+    if parsed is None:
+        reading = extract_reading(state)
+        return ExtractedData(reading.data, reading.unit, reading.source_unit)
+    data, unit, device_class = parsed
 
     # Normalize unit to string (handle enum values with .value attribute)
     unit_str: str | None = unit.value if isinstance(unit, StrEnum) else unit
 
     # Convert values to base units
     if isinstance(data, Sequence):
-        converted_data: list[tuple[int, float]] = []
-        base_unit: UnitOfMeasurement | str | None = unit_str
-        for ts, point_value in data:
-            converted_value, base_unit, _ = convert_to_base_unit(
-                point_value,
-                unit_str,
-                device_class,
-            )
-            converted_data.append((ts, converted_value))
+        conversion, base_unit, _ = base_unit_conversion(unit_str, device_class)
+        points = np.asarray(data, dtype=np.float64).reshape(-1, 2)
 
-        # Separate duplicate timestamps to prevent interpolation (also converts int timestamps to float)
-        separated_data = separate_duplicate_timestamps(converted_data)
-        return ExtractedData(separated_data, base_unit)
+        # Separate duplicate timestamps to prevent interpolation
+        separated_data = separate_duplicate_timestamps(points[:, 0], conversion.apply(points[:, 1]))
+        return ExtractedData(separated_data, base_unit, unit_str)
 
     # Convert single value
     converted_value, base_unit, _ = convert_to_base_unit(data, unit_str, device_class)
-    return ExtractedData(converted_value, base_unit)
+    return ExtractedData(converted_value, base_unit, unit_str)
 
 
 __all__ = [
-    "FORMATS",
-    "DataExtractor",
+    "PARSERS",
     "EntityMetadata",
-    "ExtractorFormat",
+    "ExtractedData",
+    "Parse",
     "extract",
+    "extract_reading",
+    "state_unit",
+    "state_unit_conversion",
 ]

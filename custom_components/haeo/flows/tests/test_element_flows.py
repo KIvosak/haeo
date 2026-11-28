@@ -3,8 +3,14 @@
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from importlib import import_module
 from types import MappingProxyType
-from typing import Any, Literal, TypedDict, cast
+
+# The synthetic test adapter below must accept ElementAdapter's own Any-typed protocol
+# methods (config: Any, **_kwargs: Any; core/adapters/registry.py) to satisfy that
+# Protocol, and `_create_flow`/flow-driving helpers here call per-element step methods
+# and monkeypatch async_create_entry, which a static flow base type cannot express.
+from typing import Any, Literal, TypedDict  # noqa: TID251
 from unittest.mock import Mock
 
 from homeassistant.config_entries import ConfigSubentry, ConfigSubentryFlow, SubentryFlowResult
@@ -18,33 +24,51 @@ from custom_components.haeo.const import CONF_INTEGRATION_TYPE, DOMAIN, INTEGRAT
 from custom_components.haeo.core.adapters.registry import ELEMENT_TYPES
 from custom_components.haeo.core.const import (
     CONF_ELEMENT_TYPE,
+    CONF_HORIZON,
     CONF_NAME,
-    CONF_TIER_1_COUNT,
-    CONF_TIER_1_DURATION,
-    CONF_TIER_2_COUNT,
-    CONF_TIER_2_DURATION,
-    CONF_TIER_3_COUNT,
-    CONF_TIER_3_DURATION,
-    CONF_TIER_4_COUNT,
-    CONF_TIER_4_DURATION,
-    DEFAULT_TIER_1_COUNT,
-    DEFAULT_TIER_1_DURATION,
-    DEFAULT_TIER_2_COUNT,
-    DEFAULT_TIER_2_DURATION,
-    DEFAULT_TIER_3_COUNT,
-    DEFAULT_TIER_3_DURATION,
-    DEFAULT_TIER_4_COUNT,
-    DEFAULT_TIER_4_DURATION,
+    HORIZON_PRESET_2_DAYS,
     ConnectivityLevel,
 )
-from custom_components.haeo.core.model import OutputData
+from custom_components.haeo.core.model import ModelElementConfig, ModelOutputName, OutputData
 from custom_components.haeo.core.schema.elements import ElementType, battery, connection, grid, node
-from custom_components.haeo.elements import ElementOutputName
-from custom_components.haeo.elements.input_fields import InputFieldInfo
-from custom_components.haeo.flows import HUB_SECTION_COMMON, HUB_SECTION_TIERS, get_element_flow_classes
+from custom_components.haeo.core.schema.horizon_value import as_horizon_preset_value
+from custom_components.haeo.core.schema.sections import CONF_CONNECTION
+from custom_components.haeo.elements import ElementOutputName, get_input_field_schema_info, get_input_fields
+from custom_components.haeo.elements.input_fields import AnyInputFieldInfo
+from custom_components.haeo.flows import HUB_SECTION_COMMON, get_element_flow_classes
 
 # Policy uses a multi-step menu-driven flow incompatible with the generic single-step tests
 SINGLE_STEP_ELEMENT_TYPES: tuple[ElementType, ...] = tuple(et for et in ELEMENT_TYPES if et != ElementType.POLICY)
+
+CONNECTED_ELEMENT_TYPES: tuple[ElementType, ...] = tuple(
+    et
+    for et in SINGLE_STEP_ELEMENT_TYPES
+    if CONF_CONNECTION in import_module(f"custom_components.haeo.flows.tests.test_data.{et}").VALID_DATA[0]["config"]
+)
+
+NEVER_ENDPOINT_TYPE: ElementType = next(
+    et for et, adapter in ELEMENT_TYPES.items() if adapter.connectivity == ConnectivityLevel.NEVER.value
+)
+
+
+def _first_required_input(element_type: ElementType) -> tuple[str, str] | None:
+    """Return the section and name of the first input field a flow requires a value for."""
+    input_fields = get_input_fields(element_type)
+    schema_info = get_input_field_schema_info(element_type, input_fields)
+    return next(
+        (
+            (section, field_name)
+            for section, fields in input_fields.items()
+            for field_name, field_info in fields.items()
+            if field_info.force_required or not schema_info[section][field_name].is_optional
+        ),
+        None,
+    )
+
+
+REQUIRED_INPUTS: tuple[tuple[ElementType, str, str], ...] = tuple(
+    (et, *required) for et in SINGLE_STEP_ELEMENT_TYPES if (required := _first_required_input(et)) is not None
+)
 
 ALL_ELEMENT_TYPES: tuple[ElementType, ...] = tuple(ELEMENT_TYPES)
 
@@ -106,25 +130,28 @@ def _prepare_flow_context(
     hass: HomeAssistant,
     hub_entry: MockConfigEntry,
     element_type: ElementType,
-    config: dict[str, Any],
+    config: Mapping[str, object],
 ) -> None:
     """Populate dependent participants required by connection flows."""
 
     if element_type == connection.ELEMENT_TYPE:
         endpoints = config.get(connection.SECTION_ENDPOINTS, {})
-        for key in (connection.CONF_SOURCE, connection.CONF_TARGET):
-            endpoint = endpoints.get(key)
-            if isinstance(endpoint, str) and endpoint:
-                inferred_type: ElementType = grid.ELEMENT_TYPE if "grid" in endpoint.lower() else battery.ELEMENT_TYPE
-                _add_participant_subentry(hass, hub_entry, endpoint, inferred_type)
+        if isinstance(endpoints, dict):
+            for key in (connection.CONF_SOURCE, connection.CONF_TARGET):
+                endpoint = endpoints.get(key)
+                if isinstance(endpoint, str) and endpoint:
+                    inferred_type: ElementType = (
+                        grid.ELEMENT_TYPE if "grid" in endpoint.lower() else battery.ELEMENT_TYPE
+                    )
+                    _add_participant_subentry(hass, hub_entry, endpoint, inferred_type)
 
 
-def _get_element_name(config: Mapping[str, Any], element_type: ElementType) -> str:
+def _get_element_name(config: Mapping[str, object], element_type: ElementType) -> str:
     """Return the element name from a config dict."""
     return str(config.get(CONF_NAME, element_type.title()))
 
 
-def _make_subentry(element_type: ElementType, config: dict[str, Any]) -> ConfigSubentry:
+def _make_subentry(element_type: ElementType, config: Mapping[str, object]) -> ConfigSubentry:
     """Create an immutable config subentry for the provided element data."""
 
     data = {CONF_ELEMENT_TYPE: element_type, **deepcopy(config)}
@@ -142,19 +169,22 @@ class FlowTestElementFactory:
 
     element_type: str = TEST_ELEMENT_TYPE
 
-    def create_config(self, *, name: str) -> dict[str, Any]:
+    def create_config(self, *, name: str) -> dict[str, object]:
         """Return a minimal configuration for a synthetic element."""
 
         return {CONF_NAME: name}
 
     def create_subentry(self, *, name: str) -> ConfigSubentry:
         """Return a config subentry for the synthetic element."""
-        return _make_subentry(cast("ElementType", self.element_type), self.create_config(name=name))
+        return _make_subentry(
+            self.element_type,  # type: ignore[arg-type]  # synthetic id is not in ElementType; cannot register without monkeypatch
+            self.create_config(name=name),
+        )
 
     def element_type_for_flow(self) -> ElementType:
-        """Return the synthetic element type cast for flow construction."""
+        """Return the synthetic element type for flow construction."""
 
-        return cast("ElementType", self.element_type)
+        return self.element_type  # type: ignore[return-value]  # synthetic id is not in ElementType enum
 
 
 class FlowTestSubentryFlowHandler(ConfigSubentryFlow):
@@ -162,14 +192,14 @@ class FlowTestSubentryFlowHandler(ConfigSubentryFlow):
 
     async def async_step_user(
         self,
-        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002 (required by ConfigSubentryFlow interface)
     ) -> SubentryFlowResult:
         """Handle user step for mock element."""
         return self.async_create_entry(title="Test", data={})
 
     async def async_step_reconfigure(
         self,
-        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002 (required by ConfigSubentryFlow interface)
     ) -> SubentryFlowResult:
         """Handle reconfigure step for mock element."""
         return self.async_update_and_abort(self._get_entry(), self._get_reconfigure_subentry(), data={})
@@ -187,27 +217,31 @@ def flow_test_element_factory(monkeypatch: pytest.MonkeyPatch) -> FlowTestElemen
         advanced: bool = False
         connectivity: str = ConnectivityLevel.ALWAYS.value
 
-        def available(self, config: Any, **_kwargs: Any) -> bool:
+        def available(self, config: object, **_kwargs: object) -> bool:
             _ = config  # Unused but required by protocol
             return True
 
-        def inputs(self, config: Any) -> dict[str, InputFieldInfo[Any]]:
+        def inputs(self, config: object) -> dict[str, AnyInputFieldInfo]:
             _ = config
             return {}
 
-        def model_elements(self, config: Any) -> list[dict[str, Any]]:  # noqa: ARG002
+        def model_elements(self, config: Any) -> list[ModelElementConfig]:  # noqa: ARG002 (required by adapter protocol)
             return []
 
         def outputs(
             self,
-            name: str,  # noqa: ARG002
-            model_outputs: Mapping[str, Mapping[Any, OutputData]],  # noqa: ARG002
+            name: str,  # noqa: ARG002 (required by adapter protocol)
+            model_outputs: Mapping[str, Mapping[ModelOutputName, OutputData]],  # noqa: ARG002 (required by adapter protocol)
             **_kwargs: Any,
         ) -> Mapping[str, Mapping[ElementOutputName, OutputData]]:
             return {}
 
     entry = FlowTestAdapter()
-    monkeypatch.setitem(ELEMENT_TYPES, cast("ElementType", TEST_ELEMENT_TYPE), entry)
+    monkeypatch.setitem(
+        ELEMENT_TYPES,
+        TEST_ELEMENT_TYPE,  # type: ignore[arg-type]  # synthetic id is not in ElementType; registry key type cannot be extended in tests
+        entry,
+    )
     return FlowTestElementFactory()
 
 
@@ -219,17 +253,7 @@ def hub_entry(hass: HomeAssistant) -> MockConfigEntry:
         domain=DOMAIN,
         data={
             CONF_INTEGRATION_TYPE: INTEGRATION_TYPE_HUB,
-            HUB_SECTION_COMMON: {CONF_NAME: "Test Hub"},
-            HUB_SECTION_TIERS: {
-                CONF_TIER_1_COUNT: DEFAULT_TIER_1_COUNT,
-                CONF_TIER_1_DURATION: DEFAULT_TIER_1_DURATION,
-                CONF_TIER_2_COUNT: DEFAULT_TIER_2_COUNT,
-                CONF_TIER_2_DURATION: DEFAULT_TIER_2_DURATION,
-                CONF_TIER_3_COUNT: DEFAULT_TIER_3_COUNT,
-                CONF_TIER_3_DURATION: DEFAULT_TIER_3_DURATION,
-                CONF_TIER_4_COUNT: DEFAULT_TIER_4_COUNT,
-                CONF_TIER_4_DURATION: DEFAULT_TIER_4_DURATION,
-            },
+            HUB_SECTION_COMMON: {CONF_NAME: "Test Hub", CONF_HORIZON: as_horizon_preset_value(HORIZON_PRESET_2_DAYS)},
         },
         entry_id="test_hub_id",
     )
@@ -294,6 +318,46 @@ async def test_element_flow_user_step_missing_name(
     result = await flow.async_step_user(user_input=base_input)
     assert result.get("type") == FlowResultType.FORM
     assert result.get("errors") == {CONF_NAME: "missing_name"}
+
+
+@pytest.mark.parametrize("element_type", CONNECTED_ELEMENT_TYPES)
+async def test_element_flow_rejects_endpoint_that_is_never_connected(
+    hass: HomeAssistant,
+    hub_entry: MockConfigEntry,
+    element_type: ElementType,
+    element_test_data: dict[ElementType, ElementTestData],
+) -> None:
+    """Connecting to an element that is never a connection endpoint is rejected."""
+    endpoint = _add_participant_subentry(hass, hub_entry, "Endpoint", NEVER_ENDPOINT_TYPE)
+    user_input = deepcopy(element_test_data[element_type].valid[0].config)
+    user_input[CONF_CONNECTION] = endpoint.title
+
+    flow = _create_flow(hass, hub_entry, element_type)
+    result = await flow.async_step_user(user_input=user_input)
+
+    assert result.get("type") == FlowResultType.FORM
+    assert result.get("errors") == {CONF_CONNECTION: "invalid_endpoint"}
+
+
+@pytest.mark.parametrize(("element_type", "section", "field_name"), REQUIRED_INPUTS)
+async def test_element_flow_requires_a_value_for_required_inputs(
+    hass: HomeAssistant,
+    hub_entry: MockConfigEntry,
+    element_type: ElementType,
+    section: str,
+    field_name: str,
+    element_test_data: dict[ElementType, ElementTestData],
+) -> None:
+    """Leaving a required input without a value reports an error on its section."""
+    user_input = deepcopy(element_test_data[element_type].valid[0].config)
+    _prepare_flow_context(hass, hub_entry, element_type, user_input)
+    user_input[section] = {**user_input[section], field_name: None}
+
+    flow = _create_flow(hass, hub_entry, element_type)
+    result = await flow.async_step_user(user_input=user_input)
+
+    assert result.get("type") == FlowResultType.FORM
+    assert result.get("errors") == {section: "required"}
 
 
 @pytest.mark.parametrize("element_type", SINGLE_STEP_ELEMENT_TYPES)
